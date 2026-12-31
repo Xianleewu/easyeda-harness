@@ -10,12 +10,28 @@ git clone https://github.com/Xianleewu/easyeda-harness.git
 cd easyeda-harness
 npm ci
 npm run doctor:offline
+```
+
+Use Git and Node.js 20+. Offline work needs only the steps above. For live work run
+`npm run setup:mcp` to inspect launcher paths and get official installation links or
+a local stdio configuration. It does not start a server, install software, edit settings
+or verify a connection. Choose one service below and rerun in the same terminal.
+Examples use Bash. In PowerShell set variables with e.g. `$env:EASYEDA_TRANSPORT = "desktop"`.
+
+## A. Desktop MCP (preferred)
+
+[Install EasyEDA Pro](https://easyeda.com/page/download) **4.1.70 or later**. The CLI and
+MCP server are built in. Open the target project and document.
+
+```bash
+export EASYEDA_TRANSPORT=desktop
+# export EASYEDA_CLI="/absolute/path/to/easyeda-pro"
+npm run setup:mcp
+npm run doctor
 node wf.mjs status
 ```
 
-## Desktop discovery
-
-Open the target in EasyEDA Pro. The [desktop MCP](https://prodocs.lceda.cn/cn/api/guide/cli.html)
+The [desktop MCP](https://prodocs.lceda.cn/cn/api/guide/cli.html)
 entry is `lceda-pro --mcp stdio`. Set `EASYEDA_CLI` to the executable path if needed.
 Use `EASYEDA_SESSION_ID` to select one existing session. On Linux an isolated TMPDIR can
 hide the running client's Unix socket. Check socket visibility if the session list is empty.
@@ -26,24 +42,73 @@ executable is absent and no desktop target is configured, status uses Gateway MC
 A failed call or identity mismatch stops discovery. Check the returned `transport`.
 Set `EASYEDA_PROJECT_UUID` and `EASYEDA_DOCUMENT_UUID` to assert the target.
 
-## Gateway discovery and guarded operations
+## B. Run API Gateway MCP
 
 Install [Run API Gateway](https://jlc-ext.com/item/oshwhub/run-api-gateway), enable External
 Interaction and export the service package from Connection settings. Extract it into
-`~/.easyeda-gateway` or set `EASYEDA_GATEWAY_DIR` to the directory containing `bridge.mjs`.
-Connect the extension. Its MCP entry, `node bridge.mjs --mcp-stdio`, can start the local
+`~/.easyeda-gateway` or set `EASYEDA_GATEWAY_DIR` to a permanent directory containing `bridge.mjs`
+and `config.json`. The Windows default is `%USERPROFILE%\.easyeda-gateway`. Keep the
+bundled scripts and setup files together. Its MCP entry, `node bridge.mjs --mcp-stdio`, can start the local
 service automatically. Use `npm run bridge` for manual startup.
 
 ```bash
 export EASYEDA_TRANSPORT=gateway
-node wf.mjs status
+npm run setup:mcp
+npm run bridge
+# In the editor select Run API Gateway → Start Bridge. Keep the panel open or minimized.
 npm run doctor
+node wf.mjs status
 ```
+
+If prompted, enter the current pairing code locally. Keep codes, tokens, service output and
+personal configuration out of chat and Git. For `EDA_NOT_CONNECTED` check extension
+permissions, panel and pairing. After upgrading the extension, export the matching package,
+review the bundled `AGENT-SETUP.md` and repeat verification.
+
+## Verify the target
 
 Set `EASYEDA_WINDOW_ID` to the Gateway clientId to select a specific window. This also
 selects Gateway for `wf status`. Desktop session IDs and Gateway window IDs are distinct.
 Run `node wf.mjs status --verify` with both services active to compare project and document UUIDs. Missing or different UUIDs fail verification. Doctor checks Node, dependencies,
 the selected MCP backend and the editor connection.
+
+Check the transport, online mode, project UUID and document UUID against the requested target.
+A connected editor may have no active document. Resolve missing or ambiguous identity before editing.
+
+## Optional native tools in an agent
+
+The harness starts MCP over stdio itself. Register a server only for direct access to the
+official tools in your agent.
+
+1. For Gateway, read the exported `AGENT-SETUP.md`. Install `AGENT-SKILL.md` as
+   `~/.agents/skills/easyeda-gateway/SKILL.md` for Codex or
+   `~/.claude/skills/easyeda-gateway/SKILL.md` for Claude Code. Replace service directory
+   placeholders with its absolute path. Desktop MCP works without this skill.
+2. Run `npm run --silent setup:mcp -- --json`. Merge the selected entry into private settings
+   for clients using `mcpServers`. For Codex or Claude Code, check `codex mcp list` or
+   `claude mcp list` first and reuse any matching entry. Otherwise run only the line for your
+   client and service, substituting the generated command and arguments for custom paths.
+
+```bash
+# Desktop
+codex mcp add easyeda-desktop -- lceda-pro --mcp stdio
+claude mcp add --transport stdio --scope local easyeda-desktop -- lceda-pro --mcp stdio
+# Gateway
+codex mcp add easyeda-gateway -- node "$HOME/.easyeda-gateway/bridge.mjs" --mcp-stdio
+claude mcp add --transport stdio --scope local easyeda-gateway -- node "$HOME/.easyeda-gateway/bridge.mjs" --mcp-stdio
+```
+
+3. Reload the agent. For desktop verify `lceda-pro.help` and `lceda-pro.call` (international
+   prefix `easyeda-pro`) and look up `session.list` with `help`. For Gateway verify `eda_context`,
+   `eda_project` and `eda_check`, then call `eda_context`. Confirm identity with
+   `node wf.mjs status`. Keep all design writes inside harness transactions.
+4. For API reference or extension development, extract `easyeda-api/` from the
+   [latest official release](https://github.com/easyeda/easyeda-api-skill/releases/latest/download/easyeda-api-skill.zip)
+   into your skills directory, verify `easyeda-api/SKILL.md` and reload the agent.
+   API Skill v2 ships without a bridge or npm setup. Check ownership and authorization
+   before removing an older registration.
+
+## Diagnostics and acceptance
 
 Gateway MCP offers `eda_check` for netlists, DRC and unrouted connections. The v2.1.1
 structured PCB DRC summary includes at most 200 violation details. Acceptance also requires

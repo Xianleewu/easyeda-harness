@@ -22,10 +22,15 @@ content**: it adapts to any board via roles and patterns, never hardcoded device
 ```bash
 npm ci
 npm run doctor:offline
-node wf.mjs status             # desktop MCP session, project and document
+npm run setup:mcp              # check local paths and print optional agent configuration
 npm run doctor                 # selected MCP and editor readiness
+node wf.mjs status             # selected MCP session, project and document
 node wf.mjs check --drc        # diagnostic only, no receipt
 ```
+
+EasyEDA Pro 4.1.70+ includes desktop MCP. For the extension, export the Run API Gateway
+service package. The harness launches stdio itself. Native registration in Codex or Claude Code
+is optional and covered in the [guide](docs/getting-started.en.md).
 
 Desktop MCP is preferred. Set `EASYEDA_TRANSPORT=gateway` to use the extension MCP.
 Use `wf status --verify` to compare project and document IDs when both are available.

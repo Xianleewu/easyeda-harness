@@ -7,6 +7,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "setup": "npm ci && npm run doctor:offline",
+    "setup:mcp": "node scripts/setup-mcp.mjs",
     "doctor": "node scripts/doctor.mjs",
     "doctor:offline": "node scripts/doctor.mjs --offline",
     "bridge": "node scripts/start-bridge.mjs",

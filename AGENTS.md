@@ -1,5 +1,19 @@
 # Agent Quick Start
 
+## First live use on this machine
+
+1. Read [installation](docs/getting-started.en.md) or [中文安装指南](docs/getting-started.md).
+   With Node.js 20+ run `npm ci` and `npm run doctor:offline`. For live work also run
+   `npm run setup:mcp`.
+2. Follow the printed installation hints. Prefer EasyEDA Pro 4.1.70+ with built-in MCP
+   (`EASYEDA_CLI` selects the executable). For Run API Gateway use its exported service
+   package (`EASYEDA_GATEWAY_DIR`). API Skill v2 supplies optional API docs only.
+3. The harness starts stdio itself. If the user wants native agent tools, follow the guide
+   to install the Gateway skill when applicable, register one server and verify it after
+   reload. Keep private configuration outside Git. Do not overwrite existing registrations.
+4. Run `npm run doctor`, then `node wf.mjs status` and compare both UUIDs with the requested
+   target. Empty or ambiguous identity blocks edits. Never use bare `wf check` for discovery.
+
 ## Mandatory execution contract
 
 Use `wf.mjs` for live EasyEDA work. Repository maintenance and offline compilation need no live
@@ -178,6 +192,8 @@ tool supports direct changes. See [setup](docs/getting-started.en.md) or [中文
 ```bash
 npm ci
 npm run doctor:offline
+npm run setup:mcp              # inspect local paths and print optional native configuration
+npm run doctor
 node wf.mjs status             # read-only MCP discovery
 node wf.mjs check --drc        # diagnostic only, no receipt
 node wf.mjs lint               # schematic preflight with private evidence

@@ -21,7 +21,9 @@ Use `AGENTS.md` as the source of truth.
 
 In short:
 
-1. Run `npm ci` and `npm run doctor:offline`.
+1. 首次安装运行 `npm ci` 和 `npm run doctor:offline`。需要连接编辑器时运行 `npm run setup:mcp`，
+   按[中文安装指南](docs/getting-started.md)配置桌面 MCP 或 Gateway。仓库可自行启动 stdio。
+   只有需要在 Claude Code 直接调用原生工具时才注册 MCP 和安装相应技能。
 2. Use `node wf.mjs status` for desktop MCP discovery. Use `node wf.mjs status --gateway`
    to inspect a Gateway window. Pin the backend with `EASYEDA_TRANSPORT=desktop` or `gateway`. See [installation](docs/getting-started.en.md).
 3. Run `npm run doctor` before live transactions. For schematic work, use `wf lint`,

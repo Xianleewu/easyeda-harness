@@ -64,10 +64,15 @@ export function desktopCommands(call,prefix) {
     };
 }
 
+export function editorLaunch(backend,env=process.env) {
+  if (!['desktop','gateway'].includes(backend)) throw Error('Select desktop or gateway');
+  return backend==='gateway' ? {command:process.execPath,args:[gatewayPath(env),'--mcp-stdio']} :
+    {command:env.EASYEDA_CLI || 'lceda-pro',args:['--mcp','stdio',...(env.EASYEDA_CLI_NO_SANDBOX==='1'?['--no-sandbox']:[])]};
+}
+
 async function open(backend,env) {
   const gateway=backend==='gateway';
-  const options=gateway ? {command:process.execPath,args:[gatewayPath(env),'--mcp-stdio']} :
-    {command:env.EASYEDA_CLI || 'lceda-pro',args:['--mcp','stdio',...(env.EASYEDA_CLI_NO_SANDBOX==='1'?['--no-sandbox']:[])]};
+  const options=editorLaunch(backend,env);
   const childEnv={};
   for (const key of ['TMPDIR','TMP','TEMP','LANG','LC_ALL','DISPLAY','WAYLAND_DISPLAY','XAUTHORITY',
     'XDG_RUNTIME_DIR','XDG_CONFIG_HOME','XDG_CACHE_HOME','DBUS_SESSION_BUS_ADDRESS'])

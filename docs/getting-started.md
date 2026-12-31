@@ -7,7 +7,7 @@
 
 ## 1. 安装本仓库
 
-要求 Node.js 20 或更高版本、Git，以及 EasyEDA 专业版桌面客户端。
+本地开发需要 Git 和 Node.js 20+。要连接编辑器，再按第 2 节选一个 MCP 服务。
 
 ```bash
 git clone https://github.com/Xianleewu/easyeda-harness.git
@@ -21,33 +21,86 @@ npm run doctor:offline
 
 ## 2. 选择 MCP 入口
 
-### 查看桌面会话
+先运行 `npm run setup:mcp`。它只检查启动文件路径，缺少工具时给出官方安装地址和环境变量。
+路径可用时输出本机 stdio 配置。它不会安装软件、启动服务、修改 Agent 设置或验证工程身份。
+选择下面一个入口，安装或调整环境变量后在同一终端重新运行此命令。只用仓库命令时可以跳过原生工具注册。
+示例使用 Bash，PowerShell 中用 `$env:EASYEDA_TRANSPORT = "desktop"` 等方式设置变量。
 
-打开目标工程，运行 `node wf.mjs status`。仓库通过
-[桌面原生 MCP](https://prodocs.lceda.cn/cn/api/guide/cli.html) 启动
-`lceda-pro --mcp stdio`，查询工具和命令定义，复用现有会话读取工程与文档 UUID。
-它不会打开或保存工程、运行 DRC、生成回执，也不会修改 Agent 的 MCP 配置。
+### A. 桌面原生 MCP（首选）
+
+从[官网下载](https://easyeda.com/page/download)安装 EasyEDA Pro **4.1.70 或以上**。
+[官方 CLI 和 MCP](https://prodocs.lceda.cn/cn/api/guide/cli.html) 随客户端提供，无需扩展。
+打开目标工程及图页。仓库默认启动 `lceda-pro --mcp stdio`，国际版可指定 `easyeda-pro`。
+
+```bash
+export EASYEDA_TRANSPORT=desktop
+# export EASYEDA_CLI="/absolute/path/to/easyeda-pro"
+npm run setup:mcp
+npm run doctor
+node wf.mjs status
+```
+
+`status` 复用现有会话读取工程与文档 UUID。它不会打开或保存工程、运行 DRC 或生成回执。
 
 - 可执行文件不在 PATH 时，用 `EASYEDA_CLI` 指定绝对路径。多个会话用 `EASYEDA_SESSION_ID` 选择。
 - Linux 客户端通过临时目录下的 Unix 套接字发现已有窗口。隔离 TMPDIR 后若列表为空，检查该目录能否访问当前用户已运行的客户端套接字。
 - 未指定客户端或会话且找不到默认可执行文件时，自动使用 Gateway MCP。会话失效、身份不符或调用失败时直接停止。
 - `EASYEDA_PROJECT_UUID` 和 `EASYEDA_DOCUMENT_UUID` 可用于断言目标。输出的 `transport` 标明实际通道。
 
-### 核对 Gateway 窗口并准备实时事务
+### B. Run API Gateway 扩展 MCP
 
 1. 在编辑器安装并启用 [Run API Gateway](https://jlc-ext.com/item/oshwhub/run-api-gateway)，允许外部交互。
-2. 从扩展设置的「连接」页导出服务包并解压到 `~/.easyeda-gateway`，或将 `EASYEDA_GATEWAY_DIR` 指向含 `bridge.mjs` 的目录。启动扩展连接。
+2. 从扩展设置的「连接」页导出服务包并解压到 `~/.easyeda-gateway`，或将 `EASYEDA_GATEWAY_DIR` 指向含 `bridge.mjs` 和 `config.json` 的固定目录。Windows 默认使用 `%USERPROFILE%\.easyeda-gateway`。保留服务包自带的启动脚本和说明。
 3. 执行以下检查。扩展的 MCP 入口为 `node bridge.mjs --mcp-stdio`，可自动启动本地服务。需要手动启动时使用 `npm run bridge`。
 
 ```bash
 export EASYEDA_TRANSPORT=gateway
-node wf.mjs status
+npm run setup:mcp
+npm run bridge
+# 在编辑器中点 Run API Gateway → 开启桥接，保持状态面板打开或最小化
 npm run doctor
+node wf.mjs status
 ```
+
+若弹出配对框，在本机私下查看服务显示的配对码并输入。不要把配对码、令牌、服务输出或配置文件发到聊天或仓库。
+扩展升级后按新版设置页重新导出匹配的服务包，核对包内 `AGENT-SETUP.md`，再重跑上述检查。
+
+### 验证连接和目标
 
 多窗口时用 `EASYEDA_WINDOW_ID` 指定 Gateway 的 clientId，设置后 `wf status` 也会选择 Gateway。
 桌面 sessionId 和 Gateway clientId 不能互换。用 `node wf.mjs status --verify` 同时核对两端工程和文档 UUID。两端必须可用，任一 UUID 缺失或不一致都会失败。
 `doctor` 检查 Node、依赖、所选 MCP 和编辑器连接。仅检查连接无需 `wf check`。
+
+确认 `transport`、在线模式、`projectUuid` 和 `documentUuid` 对应用户指定的工程与图页。
+`doctor` 通过只说明存在连接。目标为空、有歧义或不一致时，先选择正确的会话和图页再继续。
+
+### 可选：在 Agent 中注册官方工具
+
+仓库命令通过 MCP SDK 自行连接。只有需要在 Agent 工具列表中直接使用官方工具时，才按以下步骤安装。
+
+1. Gateway 用户先读所导出服务包的 `AGENT-SETUP.md`。将 `AGENT-SKILL.md` 安装为
+   `~/.agents/skills/easyeda-gateway/SKILL.md`（Codex）或 `~/.claude/skills/easyeda-gateway/SKILL.md`（Claude Code）。
+   将技能中的服务目录占位符替换为实际绝对路径。桌面原生 MCP 无需此技能。
+2. 运行 `npm run --silent setup:mcp -- --json`，取所选服务的 `command` 和 `args`。
+   支持 `mcpServers` 的客户端可把该条目合并到私有配置。Codex 或 Claude Code 可用以下命令，
+   只执行符合当前客户端和通道的一行。先用 `codex mcp list` 或 `claude mcp list` 核对已有注册，复用匹配项。
+   自定义路径时按 JSON 输出替换命令和参数，保留路径引号。
+
+```bash
+# 桌面
+codex mcp add easyeda-desktop -- lceda-pro --mcp stdio
+claude mcp add --transport stdio --scope local easyeda-desktop -- lceda-pro --mcp stdio
+# Gateway
+codex mcp add easyeda-gateway -- node "$HOME/.easyeda-gateway/bridge.mjs" --mcp-stdio
+claude mcp add --transport stdio --scope local easyeda-gateway -- node "$HOME/.easyeda-gateway/bridge.mjs" --mcp-stdio
+```
+
+3. 重载 Agent。桌面端确认出现 `lceda-pro.help` / `lceda-pro.call`（国际版前缀为 `easyeda-pro`），
+   用 `help` 查看 `session.list`。Gateway 端确认有 `eda_context`、`eda_project`、`eda_check`，调用 `eda_context`。
+   再用 `node wf.mjs status` 核实目标。所有设计写入仍走仓库事务。
+4. 查 API 签名或开发扩展时，从[官方最新发布包](https://github.com/easyeda/easyeda-api-skill/releases/latest/download/easyeda-api-skill.zip)
+   解压 `easyeda-api/` 到对应技能目录，确认有 `easyeda-api/SKILL.md` 后重载 Agent。
+   API Skill v2 不含 Bridge，无需在技能目录运行 npm。升级时移除旧版桥接启动配置前，先核对归属和授权。
 
 ### 官方检查与项目验收
 
@@ -138,7 +191,9 @@ node bin/plexus.mjs deliver live.json
 
 ```text
 在 easyeda-harness 仓库工作。先逐行读取 AGENTS.md 和
-docs/workflow-review-2026-09-15.md，先用 wf status 核对目标。准备修改原理图时运行 npm run doctor 与 wf lint，
+docs/workflow-review-2026-09-15.md。首次连接按 docs/getting-started.md 运行 npm ci、
+npm run doctor:offline 和 npm run setup:mcp，配置一个官方 MCP。用 npm run doctor 和
+node wf.mjs status 核对目标。准备修改原理图时运行 wf lint，
 只从 workflow-context.json 的完整根因队列形成候选。任何 live 写入前必须先通过 compile；
 不得把当前电路的器件、网络或证据提交到公共仓库。
 ```
@@ -146,7 +201,7 @@ docs/workflow-review-2026-09-15.md，先用 wf status 核对目标。准备修�
 常见问题：
 
 - `npm ci` 失败：锁文件与 `package.json` 不一致，是仓库缺陷，不应改用 `npm install` 绕过。
-- `bridge not found`：运行 `npm run bridge`，或检查 `EASYEDA_GATEWAY_DIR` 下的 bridge.mjs。
-- Bridge 正常但无窗口：在 EasyEDA 里载入 API Gateway 扩展并打开原理图。
+- 找不到启动文件时运行 `npm run setup:mcp`，检查路径与当前通道。
+- 出现 `EDA_NOT_CONNECTED` 时检查扩展权限、桥接状态面板和配对状态。
 - `EASYEDA_TOKEN_EVIDENCE is required`：先生成并填写项目私有证据文件。
 - receipt stale：源码、规则或证据已变化；重新运行 `wf lint`，不要复用旧回执。

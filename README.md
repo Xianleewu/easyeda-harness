@@ -20,11 +20,14 @@
 ```bash
 npm ci
 npm run doctor:offline
-node wf.mjs status             # 桌面 MCP 读取已有会话、工程和文档
+npm run setup:mcp              # 检查官方工具路径，输出可选的 Agent 配置
 npm run doctor                 # 检查选中的 MCP 和编辑器连接
+node wf.mjs status             # 所选 MCP 读取已有会话、工程和文档
 node wf.mjs check --drc        # 当前图页或 PCB 的单项诊断，不签发回执
 ```
 
+首次接入请按[安装指南](docs/getting-started.md)选择官方工具。桌面版 4.1.70+ 内置 MCP，
+扩展用户从 Run API Gateway 导出服务包。仓库自行启动 stdio，Codex / Claude Code 原生工具注册可选。
 默认优先使用桌面原生 MCP。也可设置 `EASYEDA_TRANSPORT=gateway` 使用扩展 MCP。
 `wf status --verify` 比对两端的工程和文档。已有原理图的受保护实时工作流使用 `wf.mjs`。`lint` 只读并生成绑定当前文档、源码、规则和证据的
 上下文；`compile` 在本地拒绝红候选；不超过 25 个装配器件的小板可用一键轨道：
