@@ -8,6 +8,7 @@
 //   workflow-context.json            当前 lint/check 的原子工件清单
 //   workflow-preflight-receipt.json  文档/源码/规则/证据绑定
 // 证据：EASYEDA_TOKEN_EVIDENCE 必填（--token-evidence 可覆盖）。
+import {candidateDelta} from './engine/candidate_delta.mjs';
 import {startTracking,trackDocument,trackOutcome,trackFailure,trackRules} from './engine/efficiency.mjs';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -90,7 +91,9 @@ try {
   });
   writeFileSync(path.join(artifactDir,'last-offline-candidate.txt'),compiled.source);
   writeFileSync(path.join(artifactDir,'last-offline-preflight.json'),JSON.stringify(preflight,null,2));
-  for (const line of formatActionableQueue(preflight)) console.log(line);
+  if(args.includes('--delta'))console.log(JSON.stringify({prewritePass:preflight.pass,
+    ...candidateDelta(gateBaselineReport,preflight),fullReport:path.join(artifactDir,'last-offline-preflight.json')}));
+  else for (const line of formatActionableQueue(preflight)) console.log(line);
   trackRules(preflight);
   const gate = preflight.prewriteGate;
   if (!preflight.pass) {

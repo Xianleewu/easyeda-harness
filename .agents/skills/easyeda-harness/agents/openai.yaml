@@ -1,0 +1,4 @@
+interface:
+  display_name: "EasyEDA Harness"
+  short_description: "Navigate and verify EasyEDA Pro schematic and PCB changes"
+  default_prompt: "Use $easyeda-harness to review the selected EasyEDA Pro design and identify the next verifiable batch."

@@ -78,6 +78,18 @@ function intervals(top) {
   return {count:gaps.length,medianMs:median(gaps),ms:gaps.reduce((n,v)=>n+v,0),breaks};
 }
 
+function briefStats(rows){
+  const counts=new Map(),sizes=[];
+  for(const r of rows){
+    if(r.command!=='brief'||r.exit!==0||!Number.isSafeInteger(r.brief?.bytes)||
+       r.brief.bytes<0||!/^[a-f0-9]{24}$/.test(r.brief.capture))continue;
+    count(counts,r.brief.capture);
+    sizes.push(r.brief.bytes);
+  }
+  return {queries:sizes.length,captures:counts.size,medianBytes:median(sizes),
+    maxQueriesPerCapture:[...counts.values()].reduce((max,n)=>Math.max(max,n),0)};
+}
+
 export function summarize(rows) {
   const ids=new Set(rows.map(r=>r.id));
   const top=rows.filter(r=>!ids.has(r.parent));
@@ -109,7 +121,7 @@ export function summarize(rows) {
   const verified=rows.filter(r=>r.outcome==='persisted'&&r.exit===0&&!r.rollback);
   const commandMs=top.reduce((n,r)=>n+r.durationMs,0);
   const recurring=ranked(rules).map(r=>({...r,projects:ruleProjects.get(r.name).size}));
-  const gaps=intervals(top);
+  const gaps=intervals(top),briefs=briefStats(rows);
   const hints=[];
   const rollbacks=rows.filter(r=>r.rollback).length;
   if(rows.some(r=>r.rollback==='unverified'))hints.push('存在未确认的回滚记录，先核实文档和源差异，再考虑后续写入。');
@@ -122,10 +134,11 @@ export function summarize(rows) {
   if((commands.get('status')?.length||0)>Math.max(2,verified.length))
     hints.push('多次单独定位，目标未变时复用已核对的会话，连接或目标变化后重新定位。');
   if(outcomes.get('connection'))hints.push('出现连接故障，先确认窗口和未决写入状态，避免盲目重试。');
+  if(briefs.maxQueriesPerCapture>=4)hints.push('同一次取证多次局部查询，考虑一次传入多个 --ref 或 --net，并按需要调整 --limit。');
   if(gaps.count>=3&&gaps.ms>commandMs)hints.push('命令之间的间隔超过工具执行时间，检查是否反复读文件、手调坐标或等待反馈，优先复用结构化修复队列。');
   if(!hints.length&&breakdown.length)hints.push(`累计耗时最长的是 ${breakdown[0].name}，按相同任务和验收条件对照耗时再优化。`);
   return {commands:top.length,processes:rows.length,projects:projects.size,documents:docs.size,
-    gaps,commandMs,verifiedWrites:verified.length,msPerWrite:verified.length?Math.round(commandMs/verified.length):null,
+    gaps,briefs,commandMs,verifiedWrites:verified.length,msPerWrite:verified.length?Math.round(commandMs/verified.length):null,
     failedCommands:top.filter(r=>r.exit!==0&&!['blocked','review-pending','placement'].includes(r.outcome)).length,
     verifiedReadbacks:rows.filter(r=>r.outcome==='readback'&&r.exit===0).length,rollbacks,
     unverifiedRollbacks:rows.filter(r=>r.rollback==='unverified').length,checks,breakdown,
@@ -175,8 +188,8 @@ export function compareProjects(rows,cutoff) {
   for(const [project,{current,previous}] of groups){
     if(!current.length)continue;
     const metrics=batch=>{
-      const {commands,commandMs,gaps,msPerWrite,verifiedWrites,rollbacks,failedCommands,checks,rules,hints,breakdown}=summarize(batch);
-      return {commands,commandMs,gaps,msPerWrite,verifiedWrites,rollbacks,failedCommands,checks,rules,hints,breakdown};
+      const {commands,commandMs,gaps,briefs,msPerWrite,verifiedWrites,rollbacks,failedCommands,checks,rules,hints,breakdown}=summarize(batch);
+      return {commands,commandMs,gaps,briefs,msPerWrite,verifiedWrites,rollbacks,failedCommands,checks,rules,hints,breakdown};
     };
     projects.push({project:project.slice(0,12),...metrics(current),previous:previous.length?metrics(previous):null});
   }
@@ -204,6 +217,7 @@ export function efficiencyReport(args=[]) {
   const seconds=ms=>(ms/1000).toFixed(2)+'s';
   const lines=[`近 ${days} 天 · ${report.projects} 个工程 · ${report.commands} 次顶层命令 · 累计 ${seconds(report.commandMs)}（不含命令间的 AI 和人工时间）`,
     `已验证写入 ${report.verifiedWrites}，恢复复读 ${report.verifiedReadbacks}，回滚 ${report.rollbacks}，相邻取证重复 ${report.checks.duplicates}/${report.checks.comparable} 对`];
+  if(report.briefs.queries)lines.push('离线局部查询 '+report.briefs.queries+' 次 · '+report.briefs.captures+' 份取证 · 返回中位大小 '+report.briefs.medianBytes+' 字节');
   if(report.gaps.count)lines.push('同工程命令间隔（≤30 分钟） '+report.gaps.count+' 段 · 累计 '+seconds(report.gaps.ms)+' · 中位 '+seconds(report.gaps.medianMs)+' · 含等待及其它操作');
   for(const p of report.byProject.slice(0,5)){
     const cost=p.msPerWrite===null?'':(' · 每次已核验写入分摊 '+seconds(p.msPerWrite)+

@@ -4,6 +4,10 @@
 它帮助用户**设计 / 美化任意电路图**——像前端设计工作流,但面向原理图。一切用**角色 / 模式**
 泛化,绝不硬编码任何特定电路的器件名、网名、模块标题或项目夹具。任何与单一电路绑定的字面量都是缺陷。
 
+使用[仓库 Skill](.agents/skills/easyeda-harness/SKILL.md)选择工作路径。完整取证后先用
+`node wf.mjs brief`（PCB 加 `--pcb UUID`）按位号、网络或规则查局部证据，离线编译加 `--delta`
+检查新增问题。核对全局指标、遗漏项和分页，保留完整门禁。
+
 ## 每次画板都复盘
 
 开工看 `node wf.mjs runbook` 的近期建议，停滞或交接时用 `node wf.mjs efficiency --days 7` 定位瓶颈。

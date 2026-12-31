@@ -2,6 +2,8 @@
 
 [中文](README.md)
 
+[Agent Skill](.agents/skills/easyeda-harness/SKILL.md) · [Focused queries and candidate differences](docs/getting-started.en.md#brief) · [EDA workflow survey (Chinese)](docs/eda-agent-survey.md)
+
 New users should start with [Installation and first run](docs/getting-started.en.md).
 Use `node wf.mjs efficiency` to [review timing, repeated captures and rollbacks](docs/getting-started.en.md#efficiency).
 

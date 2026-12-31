@@ -13,7 +13,7 @@
 //   node wf.mjs fix --category flag-orientation  参数化功能单元修复+最终审计+计时
 //   node wf.mjs catalog <C编号...> 只读解析立创商城器件到官方库身份
 //   node wf.mjs runbook            打印 SOP
-import {startTracking,trackDocument,trackRules,trackOutcome,trackFailure,timed} from './engine/efficiency.mjs';
+import {startTracking,trackBrief,trackDocument,trackRules,trackOutcome,trackFailure,timed} from './engine/efficiency.mjs';
 import { execFileSync } from 'node:child_process';
 import { writeFileSync, readFileSync, mkdirSync, realpathSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import {withEditorWorkflow} from './engine/editor_mcp.mjs';
 import { executeCode,listEdaWindows } from './engine/bridge_client.mjs';
+import {invalidateBrief,publishBrief,readBrief} from './engine/design_brief.mjs';
+import {candidateDelta} from './engine/candidate_delta.mjs';
 import {checkSourceIdentity} from './engine/source_transaction.mjs';
 import {readInventory} from './engine/bridge_windows.mjs';
 import { assertSource } from './assert_source.mjs';
@@ -44,7 +46,7 @@ let readBinding=null;
 // A read-only check may outlive its extension socket. A following transaction
 // can recover only the same document/project and exact captured source, never
 // the bridge's active window (which may be a read-only reference project).
-if(!['status','task','efficiency','runbook'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
+if(!['status','task','efficiency','runbook','brief'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
   try{
     const context=JSON.parse(readFileSync(contextPath,'utf8'));
     if(context.document?.uuid===process.env.EASYEDA_DOCUMENT_UUID)
@@ -129,6 +131,12 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 
 const commandStarted=performance.now();
 async function main() {
+  if(cmd==='brief'){
+    const view=readBrief(outDir,args),json=JSON.stringify(view);
+    trackBrief(view,json);
+    console.log(json);
+    return;
+  }
   if(cmd==='efficiency'){
     const {efficiencyReport}=await import('./engine/efficiency_report.mjs');
     console.log(efficiencyReport(args));
@@ -138,8 +146,14 @@ async function main() {
     throw new Error('Unknown REPAIR_STAGE; use EASYEDA_REPAIR_STAGE=1 for a bounded repair transaction');
   if(['commit','api'].includes(cmd)&&process.env.EASYEDA_REPAIR_STAGE!==undefined&&!['0','1'].includes(process.env.EASYEDA_REPAIR_STAGE))
     throw new Error('EASYEDA_REPAIR_STAGE must be 0 or 1');
-  if(['lint','check'].includes(cmd)&&args[0]==='--rollback-source'){
+  const pcbTarget=cmd==='pcb-check'||args.includes('--pcb');
+  const capturing=['lint','audit','review','pcb-check'].includes(cmd)||cmd==='check'&&(pcbTarget||args[0]==='--rollback-source');
+  if(capturing||['commit','seed','api','pcb-sync','readback'].includes(cmd)){
     prepareArtifacts();
+    invalidateBrief(outDir,pcbTarget);
+    if(cmd==='pcb-sync')invalidateBrief(outDir,!pcbTarget);
+  }
+  if(['lint','check'].includes(cmd)&&args[0]==='--rollback-source'){
     const context=JSON.parse(readFileSync(contextPath,'utf8'));
     const rollback=JSON.parse(readFileSync(path.join(outDir,'last-rollback-verification.json'),'utf8'));
     if(!workflowWindowId||!process.env.EASYEDA_DOCUMENT_UUID||context.document?.uuid!==process.env.EASYEDA_DOCUMENT_UUID||rollback.verification?.pass!==true)
@@ -152,7 +166,7 @@ async function main() {
     readBinding={document:binding.document,expectedSource:binding.sourceContent};
   }
   const quickCheck=cmd==='check' && !['--pcb','--rollback-source','--new-project','--route-sandbox'].some(flag=>args.includes(flag));
-  if (!quickCheck && ['lint', 'check', 'audit', 'review', 'readback', 'render', 'watch', 'commit', 'seed', 'api', 'pcb-sync', 'pcb-check', 'pcb-compile', 'pcb-export', 'quick', 'fix', 'catalog', 'compare'].includes(cmd)) prepareArtifacts();
+  if (!capturing && !quickCheck && ['check', 'render', 'watch', 'pcb-compile', 'pcb-export', 'quick', 'fix', 'catalog', 'compare'].includes(cmd)) prepareArtifacts();
   if(cmd==='task'){
     if(args.length!==1) throw Error('Usage: wf task <taskId>');
     const {taskStatus}=await import('./engine/editor_checks.mjs');
@@ -219,7 +233,9 @@ async function main() {
     writeFileSync(path.join(outDir,'pcb-candidate-report.json'),JSON.stringify(compiled.report,null,2));
     const {renderPcbPreview}=await import('./engine/pcb_preview.mjs');
     writeFileSync(path.join(outDir,'candidate-preview.svg'),renderPcbPreview(compiled.snapshot,compiled.policy));
-    console.log(JSON.stringify({boardMm:[compiled.snapshot.board.widthMil*.0254,compiled.snapshot.board.heightMil*.0254],baselineDeviation:compiled.baselineReport.deviationCount,deviation:compiled.report.deviationCount,findings:compiled.report.results.filter(r=>!r.pass)},null,2));
+    if(args.includes('--delta'))console.log(JSON.stringify({deterministicPass:compiled.report.deterministicPass,
+      ...candidateDelta(compiled.baselineReport,compiled.report),fullReport:path.join(outDir,'pcb-candidate-report.json')}));
+    else console.log(JSON.stringify({boardMm:[compiled.snapshot.board.widthMil*.0254,compiled.snapshot.board.heightMil*.0254],baselineDeviation:compiled.baselineReport.deviationCount,deviation:compiled.report.deviationCount,findings:compiled.report.results.filter(r=>!r.pass)},null,2));
     if(!compiled.report.deterministicPass)process.exitCode=1;
   }else if(cmd==='device-archive'){
     prepareArtifacts();
@@ -395,6 +411,7 @@ async function main() {
       trackOutcome(result.accepted?'accepted':result.placementAccepted?'placement':'blocked');
       if(!result.placementAccepted)process.exitCode=1;
     }
+    publishBrief(outDir,true);
     console.log(JSON.stringify({document:snapshot.document,components:snapshot.components.length,outline:snapshot.outlineCoverage,
       drc:snapshot.drc.findings.length,deviations:report.deviationCount,queue:context.actionQueue.map(r=>({id:r.id,count:r.deviations.length})),context:path.join(outDir,'pcb-context.json')},null,2));
     if(!report.deterministicPass){trackOutcome('blocked');process.exitCode=1;}
@@ -470,6 +487,7 @@ async function main() {
     const receipt = createWorkflowReceipt({ repo, documentUuid:doc.uuid, source:src,
       contextText:JSON.stringify(context, null, 2), tokenEvidenceText, tokenEvidencePath });
     writeFileSync(receiptPath, JSON.stringify(receipt, null, 2));
+    publishBrief(outDir,false);
     console.log(report.drc.verified ? `DRC: ${JSON.stringify(report.drc.counts)}` : 'DRC 返回未验证，不能认定为零');
     console.log(`结构化几何: ${geometryPass ? '通过' : '失败'}；token 覆盖 ${live.coverage?.checked ?? '?'} / ${live.coverage?.expected ?? '?'}；截图 ${live.shots?.length ?? 0} 张`);
     for (const line of formatActionableQueue(live)) console.log(line);
@@ -580,6 +598,8 @@ async function main() {
     console.log(`计时证据：${result.performancePath}`);
   } else if (cmd === 'runbook') {
     console.log(RUNBOOK);
+    console.log('离线聚焦：node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--limit N] [--offset N]。读取本次完整取证中的局部信息，不签发回执。');
+    console.log('候选差异：node compile.mjs transform.mjs --delta 或 node wf.mjs pcb-compile plan.json --delta。对比完整离线检查，仍须通过原有写入门禁。');
     console.log('本机工作流复盘：node wf.mjs efficiency [--days 30] [--json] [--history 私有目录]。');
     if(process.env.EASYEDA_EFFICIENCY==='0')return;
     try {
@@ -588,7 +608,7 @@ async function main() {
       for(const hint of recent.hints.slice(0,3))console.log('近期改进建议 · '+hint);
     }catch{console.error('近期效率记录不可读，工作流门禁不受影响。');}
   } else {
-    console.log('用法: node wf.mjs efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
+    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
   }
 }
 const feedback=['audit','review'].includes(cmd)?(await import('./engine/efficiency_report.mjs')).printProjectHint:undefined;

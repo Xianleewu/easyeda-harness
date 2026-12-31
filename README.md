@@ -2,6 +2,8 @@
 
 [English](README.en.md)
 
+[Agent Skill](.agents/skills/easyeda-harness/SKILL.md) · [局部查询与候选差异](docs/getting-started.md#brief) · [KiCad、EasyEDA、Altium 等工作流调研](docs/eda-agent-survey.md)
+
 [安装与首次运行](docs/getting-started.md)介绍桌面 MCP、Run API Gateway 和项目私有证据。
 用 `node wf.mjs efficiency` [复盘画板耗时、重复取证和回滚](docs/getting-started.md#efficiency)。
 

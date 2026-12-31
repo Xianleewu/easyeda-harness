@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {workflowCli} from '../test/cli_fixture.mjs';
 import assert from 'node:assert/strict';
 import {compilePcbLayout,projectPcbPoint,canonicalPcbSource} from './pcb_layout_compile.mjs';
 import {readRecords} from './source_transaction.mjs';
@@ -121,4 +122,32 @@ test('routed label translation clears the measured drill without touching copper
  f.plan.moves.push(f.plan.moves[0]);assert.throws(()=>compilePcbLayout(f),/translation/);
  f.plan.moves.pop();f.source=f.source.replace('holeDiameter":6','holeDiameter":0');
  assert.throws(()=>compilePcbLayout(f),/drill geometry/);
+});
+
+test('PCB CLI delta uses the complete gates and preserves both green and blocked exits',async t=>{
+ const {mkdtempSync,writeFileSync,readFileSync,rmSync}=await import('node:fs');
+ const {spawnSync}=await import('node:child_process');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'pcb-delta-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const {snapshot,source,plan}=fixture();
+ snapshot.sourceArtifact=join(dir,'source.txt');
+ writeFileSync(snapshot.sourceArtifact,source);
+ writeFileSync(join(dir,'pcb-snapshot.json'),JSON.stringify(snapshot));
+ const file=join(dir,'plan.json'),cli=workflowCli(dir);
+ for(const blocked of [false,true]){
+  if(blocked)plan.policy.density.minComponentUtilization=0.95;
+  writeFileSync(file,JSON.stringify(plan));
+  const launch=args=>spawnSync(process.execPath,[cli,'pcb-compile',file,...args],{
+    encoding:'utf8',env:{...process.env,EASYEDA_ARTIFACT_DIR:dir,EASYEDA_CLI:'missing',EASYEDA_EFFICIENCY:'0'}});
+  const ordinary=launch([]),compact=launch(['--delta']);
+  assert.equal(ordinary.status,blocked?1:0,ordinary.stderr);
+  assert.equal(compact.status,ordinary.status,compact.stderr);
+  const original=JSON.parse(ordinary.stdout),view=JSON.parse(compact.stdout);
+  assert.equal(view.candidateDeviation,original.deviation);
+  assert.equal(view.deterministicPass,!blocked);
+  assert.equal(JSON.parse(readFileSync(view.fullReport,'utf8')).deviationCount,original.deviation);
+  assert.equal(view.totals.afterOnly+view.totals.retained,original.findings.reduce((n,r)=>n+r.deviations.length,0));
+ }
 });

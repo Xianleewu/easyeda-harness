@@ -110,3 +110,13 @@ test('CLI tracking is private and optional, handles damaged logs, and never chan
   assert.equal(next.stdout,'');
   assert.match(next.stderr,/本工程近 7 天/);
 });
+
+test('brief payload metrics count successful pages without turning them into live captures',()=>{
+  const capture='b'.repeat(24);
+  const rows=[100,200,300,400,900].map((bytes,i)=>row(String(i),{
+    command:'brief',brief:{capture,bytes},exit:i===4?1:0}));
+  const result=summarize(rows);
+  assert.deepEqual(result.briefs,{queries:4,captures:1,medianBytes:250,maxQueriesPerCapture:4});
+  assert.equal(result.checks.total,0);
+  assert.ok(result.hints.some(h=>h.includes('--ref')));
+});

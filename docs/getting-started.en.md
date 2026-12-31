@@ -195,6 +195,26 @@ node wf.mjs efficiency --history /private/project
 - Top-level command time excludes double counting child processes. Stages can overlap. Gaps between commands in one project can include reasoning, other tools and user pauses. Gaps over 30 minutes count as breaks. Compare equivalent tasks and gates.
 - Cost per write divides cumulative project command time by successful writes verified by readback. Recovery reads, rollbacks and pending reviews are separate. Final acceptance is still required. Each failing rule counts once per process. Prioritize recurring rules across projects.
 - Adjacent captures compare geometry and netlist fingerprints on one document, or canonical source and geometry on PCB. Repeated identical captures between writes suggest batching work on the same cell. Keep live preflight, save, readback, DRC and acceptance intact. `--history` reads legacy `judge_report.json` files and adjacent geometry and netlists. It groups by evidence parent directory and reports separately without guessing elapsed time.
-- Reproduce one recurring bottleneck on generic inputs, improve the primitive or diagnostic, add a regression test and compare calls and timing with unchanged gates. Publish only generic findings.
+- `efficiency` counts successful `brief` queries, distinct captures and median JSON response size in bytes. Filters are excluded. Reproduce one recurring bottleneck on generic inputs, improve the primitive or diagnostic, add a regression test and compare calls and timing with unchanged gates. Publish only generic findings.
 
 The default directory is `~/.local/share/easyeda-harness/efficiency/` with one JSONL file per UTC day. Set `EASYEDA_EFFICIENCY_DIR` to a private directory outside the repository or `EASYEDA_EFFICIENCY=0` to disable recording and automatic hints. The log contains timestamps, process relationships, command categories, stage counts, outcomes, rule IDs and hashes of project, document, workspace and evidence. Raw UUIDs, paths, arguments, error text and design content are excluded. No uploads occur. Hashes are linkable across runs, so keep the files private. The reporting window does not delete files. Remove old daily files manually as needed. Abrupt exits may leave gaps.
+
+<a id="brief"></a>
+## Focused queries and candidate differences
+
+Start or reload a Codex session supporting repository skills in this checkout to discover `$easyeda-harness`. Other agents can read [SKILL.md](../.agents/skills/easyeda-harness/SKILL.md) directly. This needs no global install or extra MCP registration.
+
+Keep the same private `EASYEDA_ARTIFACT_DIR` outside Git. After a complete schematic `node wf.mjs lint` or PCB `node wf.mjs check --pcb "$PCB_UUID"`, run only the needed commands from the repository root. Substitute actual selectors from that capture.
+
+```bash
+node wf.mjs brief --ref "$REF" --ref "$PEER"
+node wf.mjs brief --pcb "$PCB_UUID" --net "$NET"
+node wf.mjs brief --pcb "$PCB_UUID" --rule "$RULE" --limit 8 --offset 8
+node compile.mjs "$TRANSFORM" --delta
+node wf.mjs pcb-compile "$PLAN" --delta
+```
+
+- `brief` reads local files and emits one JSON object. Check `document`, `capturedAt` and global `state` first. An empty local view proves nothing about delivery. Older captures, changed files, failed captures and writes can leave the binding unavailable. Confirm the target before a new authorized capture. The query never starts an editor.
+- Omit filters for an overview. Repeat `--ref` or `--net` for a union. Combining references with nets intersects terminals. `--rule` filters findings only. Inspect `missing`. Structured matches can omit free-text or geometric relationships. Use `findings.items[].index` as the zero-based deviation index for that rule in the full queue.
+- `parts`, `terminals`, `peers`, `tracks` and `findings` have separate pages using the same `--offset` and `--limit` (default 8, range 1 to 50). Follow `nextOffset` and read original evidence where `truncated` appears. Schematic terminals use the authoritative netlist for the current sheet. PCB coordinates use mil. `lengthMm` sums lines and arcs only, excluding vias and pours. A `null` net remains unknown.
+- `--delta` compares complete offline rule findings. `afterOnly` is unique to the candidate, `beforeOnly` unique to the baseline and `retained` unchanged. A moved finding can appear on both sides. The schematic compiler logs a JSON line and the PCB compiler returns one JSON object. `fullReport` points to the complete candidate result. Always check actual persisted state separately.

@@ -1,5 +1,11 @@
 # Agent Quick Start
 
+For setup, offline questions and live work follow the [repository Skill](.agents/skills/easyeda-harness/SKILL.md).
+After full capture, use `node wf.mjs brief` (PCB adds `--pcb UUID`) with repeated `--ref`,
+`--net` or `--rule` to inspect a functional unit. Check identity, missing selectors and
+pagination. Use `--delta` on either offline compiler to spot new findings. Full evidence,
+the original gates and the acceptance requirements below remain mandatory.
+
 ## First live use on this machine
 
 1. Read [installation](docs/getting-started.en.md) or [中文安装指南](docs/getting-started.md).

@@ -238,6 +238,28 @@ node wf.mjs efficiency --history /私有目录/历史工程
 - 顶层命令累计时间排除子进程重复计时。阶段可重叠，不能相加。同工程相邻命令间隔单列，超过 30 分钟的间隔单独计数。间隔可能包括 AI 推理、其它工具和用户等待。统一任务规模和验收条件后再比较。
 - 每次写入分摊时间等于该工程命令累计时间除以成功保存且回读核验的写入次数。恢复回读、回滚和人工复核待定单列。写入成功仍需最终验收。规则次数按进程去重，多个工程都出现的规则优先改进通用原语。
 - 相邻相同表示同一文档的几何与网表摘要一致，PCB 比较规范化源和几何。若写后至下次写前反复相同，考虑合并同一功能单元的操作。仍要执行实时预检、保存回读、DRC 和验收。`--history` 只读扫描指定私有目录内的旧 `judge_report.json` 及配套几何、网表，按证据父目录比较，单独统计，不推算历史耗时。
-- 每次复盘优先选一个重复瓶颈。用通用输入复现，改进对应原语或诊断，补回归测试，再用相同门禁对比调用次数和耗时。仅将通用结论写入仓库。
+- `efficiency` 统计成功的 `brief` 查询次数、去重取证数和返回 JSON 的中位字节数，不记录查询条件。单次取证查询过多时提示批量查询。每次复盘优先选一个重复瓶颈。用通用输入复现，改进对应原语或诊断，补回归测试，再用相同门禁对比调用次数和耗时。仅将通用结论写入仓库。
 
 默认目录为 `~/.local/share/easyeda-harness/efficiency/`，每日一个 JSONL 文件。可将 `EASYEDA_EFFICIENCY_DIR` 设为仓库外的私有目录，`EASYEDA_EFFICIENCY=0` 关闭记录和自动提示。日志包含时间、进程关联、命令类别、阶段计数、结果、规则编号以及工程、文档、目录和取证的哈希。不会保存命令参数、原始 UUID、路径、错误原文或图纸内容，也不会上传。哈希可跨次关联，请勿公开。查看天数不会清除日志，可手动删除旧日期文件。异常终止可能缺记录。
+
+<a id="brief"></a>
+## 8. Agent 局部查询与候选差异
+
+在本仓库启动支持项目级 Skill 的 Codex 会话即可发现 `$easyeda-harness`。若会话已打开，重新加载后使用。其它 Agent 可直接读 [SKILL.md](../.agents/skills/easyeda-harness/SKILL.md)。无需全局安装 Skill 或重复注册 MCP。
+
+继续使用同一个仓库外的 `EASYEDA_ARTIFACT_DIR`。完整运行一次原理图 `node wf.mjs lint` 或 PCB `node wf.mjs check --pcb "$PCB_UUID"` 后，根据任务选用下列命令。变量表示本次取证中的实际值，命令在仓库根目录执行。
+
+```bash
+node wf.mjs brief --ref "$REF" --ref "$PEER"
+node wf.mjs brief --pcb "$PCB_UUID" --net "$NET"
+node wf.mjs brief --pcb "$PCB_UUID" --rule "$RULE" --limit 8 --offset 8
+node compile.mjs "$TRANSFORM" --delta
+node wf.mjs pcb-compile "$PLAN" --delta
+```
+
+- `brief` 只读本地文件，输出单个 JSON。先核对 `document`、`capturedAt` 和全局 `state`。局部没有发现不能证明全板通过。旧版取证、文件变化、新取证失败或进入写事务后缺少有效绑定时，先核实目标，再按任务授权重新完整取证。离线查询不会自动启动编辑器。
+- 省略筛选条件可看概况。重复 `--ref` 或 `--net` 取并集，位号与网络之间取交集。`--rule` 只过滤发现。`missing` 展示未命中项。发现按结构化字段精确匹配，原始消息或几何关系可能需要查看完整队列。`findings.items[].index` 是对应规则偏差数组的零起始下标。
+- `parts`、`terminals`、`peers`、`tracks` 和 `findings` 独立分页，使用相同的 `--offset` 与 `--limit`（默认 8，范围 1 到 50）。按 `nextOffset` 补齐需要的页，遇到 `truncated` 查原始记录。原理图范围为当前页，网络来自权威网表。PCB 坐标单位为 mil，`lengthMm` 仅汇总同网线段和弧长，不包括过孔和铜皮。未知网络保留 `null`，不能推断悬空。
+- `--delta` 在完整离线检查后对比每条规则的记录，`afterOnly` 是候选独有，`beforeOnly` 是基线独有，`retained` 为相同记录。位置或严重度变化可能同时出现在两侧。原理图在编译日志中输出一行 JSON，PCB 输出单个 JSON。`fullReport` 指向完整候选报告。绝不将预测当成持久化结果。
+
+[调研来源与回归方法](eda-agent-survey.md)
