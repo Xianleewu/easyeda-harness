@@ -120,7 +120,14 @@ Use `wf lint` for schematic preflight or `wf check --pcb UUID` for PCB preflight
 requires an operation. Run `wf check --drc`, `wf check --netlist` or `wf check --unrouted`
 for diagnostics without a receipt. Findings, incomplete data and document drift exit nonzero.
 
-The client reuses MCP connections across consecutive operations. Gateway uses project,
+Each `wf` process reuses its selected MCP connection across calls and editor waits.
+Every operation still checks the target. Connections close when the command ends.
+Subprocesses and separate commands connect independently. Run `doctor` on first use,
+configuration changes or connection issues. Check `status` at session start and after
+a target change or reconnect. For several API operations on one cell, use bounded
+`apiBatches` in a single plan and validate each step.
+
+Gateway uses project,
 check and view tools. Atomic identity and source guards and full geometry may require
 a single script invocation. Schematic saves wait for canvas consistency and applicable
 file persistence before reopening and comparing source. On a Gateway timeout with a task ID,

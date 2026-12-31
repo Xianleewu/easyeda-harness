@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,readFileSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {withEditorWorkflow,withEditor} from './editor_mcp.mjs';
 import {executeCode} from './bridge_client.mjs';
 import {captureGatewayRegion} from './mcp_view.mjs';
 
@@ -77,4 +78,86 @@ test('Gateway capture validates actual PNG bytes and a stable tab before publish
   assert.deepEqual(readFileSync(outFile),bytes);
   assert.deepEqual(readdirSync(dir),['result.png']);
   await assert.rejects(captureGatewayRegion({windowId:'w',documentUuid:'different',region:{},outFile},connect),/target changed/);
+});
+
+function mockGateway(t) {
+  const dir=scratch(t);
+  const log=join(dir,'calls');
+  writeFileSync(join(dir,'bridge.mjs'),`
+    import {createInterface} from 'node:readline';
+    import {appendFileSync} from 'node:fs';
+    const record=message=>appendFileSync(${JSON.stringify(log)},message+'\\n');
+    for await (const line of createInterface({input:process.stdin})){
+      const {id,method,params}=JSON.parse(line);
+      if(id===undefined)continue;
+      record(method);
+      if(method==='tools/call')process.exit(1);
+      const result=method==='initialize'
+        ? {protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'mock',version:'1'}}
+        : {tools:['eda_context','eda_project'].map(name=>({name,inputSchema:{type:'object'}}))};
+      console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+    }
+    record('closed');
+  `);
+  const env={EASYEDA_GATEWAY_DIR:dir};
+  return {
+    dir, get:(backend='gateway')=>withEditor(backend,editor=>editor,env),
+    count:method=>readFileSync(log,'utf8').split('\n').filter(m=>m===method).length,
+  };
+}
+
+test('auto fallback and pinned Gateway share one connection across waits, then close on failure',async t=>{
+  const {dir,get,count}=mockGateway(t);
+  const previous=process.env.PATH;
+  try {
+    // Make the default desktop command unavailable without starting a real editor.
+    process.env.PATH=dir;
+    await assert.rejects(withEditorWorkflow(async()=>{
+      const first=await get('auto');
+      assert.equal(first.gateway,true);
+      assert.equal(await get(),first);
+      await new Promise(resolve=>setTimeout(resolve,300));
+      assert.equal(await withEditorWorkflow(()=>get('auto')),first);
+      await assert.rejects(get('desktop'),{code:'ENOENT'});
+      assert.equal(count('initialize'),1);
+      throw Error('command failed');
+    }),/command failed/);
+    assert.equal(count('closed'),1);
+  } finally {
+    process.env.PATH=previous;
+  }
+});
+
+test('a transport loss retires aliases and never replays the interrupted request',async t=>{
+  const {dir,get,count}=mockGateway(t);
+  const previous=process.env.PATH;
+  try {
+    process.env.PATH=dir;
+    await withEditorWorkflow(async()=>{
+      const first=await get('auto');
+      await assert.rejects(withEditor('gateway',editor=>editor.call('eda_project',{}),{EASYEDA_GATEWAY_DIR:dir}));
+      assert.equal(count('tools/call'),1);
+      const fresh=await get('auto');
+      assert.notEqual(fresh,first);
+      assert.equal(await get(),fresh);
+    });
+    assert.equal(count('initialize'),2);
+    assert.equal(count('tools/call'),1);
+    assert.equal(count('closed'),1);
+  } finally {
+    process.env.PATH=previous;
+  }
+});
+
+test('parallel calls share a handshake within a command, concurrent commands stay isolated',async t=>{
+  const {get,count}=mockGateway(t);
+  const run=()=>withEditorWorkflow(async()=>{
+    const [a,b]=await Promise.all([get(),get()]);
+    assert.equal(a,b);
+    return a;
+  });
+  const [a,b]=await Promise.all([run(),run()]);
+  assert.notEqual(a,b);
+  assert.equal(count('initialize'),2);
+  assert.equal(count('closed'),2);
 });

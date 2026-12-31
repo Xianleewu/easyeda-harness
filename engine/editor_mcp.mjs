@@ -1,5 +1,6 @@
 // One negotiated stdio connection per editor backend. No network port probing,
 // implicit active-window fallback, credentials in arguments or write retries.
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import path from 'node:path';
@@ -70,7 +71,7 @@ export function editorLaunch(backend,env=process.env) {
     {command:env.EASYEDA_CLI || 'lceda-pro',args:['--mcp','stdio',...(env.EASYEDA_CLI_NO_SANDBOX==='1'?['--no-sandbox']:[])]};
 }
 
-async function open(backend,env) {
+async function open(backend,env,onClose) {
   const gateway=backend==='gateway';
   const options=editorLaunch(backend,env);
   const childEnv={};
@@ -79,6 +80,7 @@ async function open(backend,env) {
     if (env[key]) childEnv[key]=env[key];
   const transport=new StdioClientTransport({...options,env:childEnv,stderr:'ignore'});
   const client=new Client({name:'easyeda-harness',version:'0.1.0'});
+  client.onclose=onClose;
   try {
     await client.connect(transport,{timeout:15000});
     const {tools}=await client.listTools({},{timeout:15000});
@@ -100,32 +102,72 @@ async function open(backend,env) {
   }
 }
 
-async function connect(backend,env) {
-  if (backend!=='auto') return open(backend,env);
-  try { return await open('desktop',env); }
-  catch(error) {
-    if(error.code!=='ENOENT' || env.EASYEDA_CLI || env.EASYEDA_SESSION_ID) throw error;
-    return open('gateway',env);
+// A command owns its transports, including idle time during compilation and
+// editor consistency waits. Direct library calls retain the short idle grace.
+const workflows=new AsyncLocalStorage();
+const standalone={pool:new Map()};
+
+function retire(scope,entry) {
+  clearTimeout(entry.timer);
+  for(const [key,current] of scope.pool) if(current===entry) scope.pool.delete(key);
+}
+
+function dispose(scope,entry) {
+  retire(scope,entry);
+  return entry.pending.then(editor=>editor.close()).catch(()=>{});
+}
+
+export async function withEditorWorkflow(operation) {
+  if(workflows.getStore()) return operation();
+  const scope={pool:new Map(),finished:false};
+  try {
+    return await workflows.run(scope,operation);
+  } finally {
+    scope.finished=true;
+    const entries=new Set(scope.pool.values());
+    await Promise.all([...entries].filter(entry=>!entry.users).map(entry=>dispose(scope,entry)));
   }
 }
 
-const pool=new Map();
-export async function withEditor(backend,operation,env=process.env) {
-  const key=JSON.stringify([backend,env.EASYEDA_CLI,env.EASYEDA_GATEWAY_DIR,env.EASYEDA_CLI_NO_SANDBOX]);
-  let entry=pool.get(key);
-  if (!entry) {
-    entry={users:0,pending:connect(backend,env)};
-    pool.set(key,entry);
+// Resolve the backend before calling user code. In particular, an ENOENT
+// thrown by an operation must never replay that operation on another backend.
+async function acquire(scope,backend,env) {
+  const keyFor=name=>JSON.stringify([name,env.EASYEDA_CLI,env.EASYEDA_GATEWAY_DIR,env.EASYEDA_CLI_NO_SANDBOX]);
+  const fallback=backend==='auto' && !env.EASYEDA_CLI && !env.EASYEDA_SESSION_ID;
+  const selected=backend==='auto'?'desktop':backend;
+  const key=keyFor(selected);
+  let entry=(fallback && scope.pool.get(keyFor('auto'))) || scope.pool.get(key);
+  if(!entry) {
+    entry={users:0,backend:selected};
+    scope.pool.set(key,entry);
+    entry.pending=open(selected,env,()=>retire(scope,entry));
   }
   clearTimeout(entry.timer);
   entry.users++;
   try {
     const editor=await entry.pending;
+    return {entry,editor};
+  } catch(error) {
+    entry.users--;
+    retire(scope,entry);
+    if(!fallback || entry.backend!=='desktop' || error.code!=='ENOENT') throw error;
+    const gateway=await acquire(scope,'gateway',env);
+    if(scope.pool.get(keyFor('gateway'))===gateway.entry)
+      scope.pool.set(keyFor('auto'),gateway.entry);
+    return gateway;
+  }
+}
+
+export async function withEditor(backend,operation,env=process.env) {
+  const scope=workflows.getStore() ?? standalone;
+  if(scope.finished) throw Error('Editor workflow already finished');
+  const {entry,editor}=await acquire(scope,backend,env);
+  try {
     return await operation(editor);
   } finally {
-    if (--entry.users===0) entry.timer=setTimeout(()=>{
-      pool.delete(key);
-      entry.pending.then(editor=>editor.close()).catch(()=>{});
-    },200);
+    if(--entry.users===0) {
+      if(scope.finished) await dispose(scope,entry);
+      else if(scope===standalone) entry.timer=setTimeout(()=>dispose(scope,entry),200);
+    }
   }
 }

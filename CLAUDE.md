@@ -26,7 +26,7 @@ In short:
    只有需要在 Claude Code 直接调用原生工具时才注册 MCP。扩展模式使用 `easyeda-gateway`，不安装独立 API 技能。
 2. Use `node wf.mjs status` for desktop MCP discovery. Use `node wf.mjs status --gateway`
    to inspect a Gateway window. Pin the backend with `EASYEDA_TRANSPORT=desktop` or `gateway`. See [installation](docs/getting-started.en.md).
-3. Run `npm run doctor` before live transactions. For schematic work, use `wf lint`,
+3. Run `npm run doctor` on first use, after configuration changes or for connection faults. For schematic work, use `wf lint`,
    offline compile, `wf commit` and `wf audit` as specified in AGENTS.md.
 4. Run `npm test` for the generic test suite.
 

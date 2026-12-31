@@ -7,7 +7,8 @@ let dependenciesOk=true;for(const name of ['@modelcontextprotocol/sdk/client/ind
 let bridge=null, connectionError;
 if(!offline)try{
  const {listEdaWindows}=await import('../engine/bridge_client.mjs');
- bridge=(await listEdaWindows()).bridge.health;
+ const {withEditorWorkflow}=await import('../engine/editor_mcp.mjs');
+ bridge=(await withEditorWorkflow(listEdaWindows)).bridge.health;
 }catch(error){connectionError=error.code;console.error(error.message);}
 const result=evaluateInstall({nodeMajor:Number(process.versions.node.split('.')[0]),dependenciesOk,bridge,offline});
 for(const check of result.checks)console.log(`${check.pass?'✓':'✗'} ${check.id}: ${check.detail}`);

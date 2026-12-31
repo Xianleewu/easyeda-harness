@@ -1,3 +1,4 @@
+import {withEditorWorkflow} from './engine/editor_mcp.mjs';
 import {waitForSchematic} from './engine/editor_checks.mjs';
 // Source-only transaction; invoke through wf.mjs so artifacts stay outside the repository.
 import {verifyPinCaptionReadback} from './engine/source_pin_captions.mjs';
@@ -181,4 +182,4 @@ async function main() {
     await restoreBefore(error.message);
   }
 }
-main().catch(e => { console.error('FAIL:',e.message); process.exitCode=1; });
+await withEditorWorkflow(main).catch(e => { console.error('FAIL:',e.message); process.exitCode=1; });

@@ -19,6 +19,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import {withEditorWorkflow} from './engine/editor_mcp.mjs';
 import { executeCode,listEdaWindows } from './engine/bridge_client.mjs';
 import { assertSource, parseSource } from './assert_source.mjs';
 import { evaluateSourceAudit, parseDrcDiagnosticRows, attributeDrcRows, currentPageDrcMagnitude } from './engine/drc_result.mjs';
@@ -128,7 +129,7 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 布局语法基线: 同侧单列标签坐短桩上方、文字朝电路;电源密集列=支线+轨名,轨源端用旗标。`;
 
 const commandStarted=performance.now();
-try {
+async function main() {
   if(['commit','api','seed','quick','fix'].includes(cmd)&&process.env.REPAIR_STAGE!==undefined)
     throw new Error('Unknown REPAIR_STAGE; use EASYEDA_REPAIR_STAGE=1 for a bounded repair transaction');
   if(['commit','api'].includes(cmd)&&process.env.EASYEDA_REPAIR_STAGE!==undefined&&!['0','1'].includes(process.env.EASYEDA_REPAIR_STAGE))
@@ -571,4 +572,5 @@ try {
   } else {
     console.log('用法: node wf.mjs status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
   }
-} catch (e) { console.error('FAIL:', e.message); process.exit(1); }
+}
+await withEditorWorkflow(main).catch(e=>{ console.error('FAIL:',e.message); process.exitCode=1; });

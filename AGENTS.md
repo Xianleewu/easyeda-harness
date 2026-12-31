@@ -120,6 +120,13 @@ that inconsistency before modifying the user's document.
 The workflow must save engineering time. Treat repeated bridge calls, screenshots, one-object repair
 commits and manual JSON inspection as workflow defects. For a normal small or medium design:
 
+- Run setup and doctor on first use, after configuration changes or for connection
+  failures. Confirm the target at session start and after a target change or reconnect.
+  Avoid repeating discovery before every read. Use the selected transport unless
+  explicitly comparing both endpoints.
+- When one cell needs several API operations, put bounded steps in one plan's
+  `apiBatches` and validate each step. Keep independent cells and rollback targets
+  separate. Keep the preflight, staged checks and saved-source verification intact.
 - Take one complete deterministic baseline, turn it into an actionable queue containing object names,
   nets, coordinates and boxes, then repair a whole functional cell per candidate.
 - Validate candidates against cached source/geometry evidence before a live write whenever the evidence
