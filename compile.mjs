@@ -67,7 +67,7 @@ try {
     console.log(`✗ 写前门禁未过 (${Date.now() - t0}ms)：${gate?.problems?.join('; ')}`);
     process.exit(1);
   }
-  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交：wf check → wf commit ${path.resolve(transformPath)}`);
+  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交：wf lint → wf commit ${path.resolve(transformPath)}`);
 } catch (e) {
   fail(e.message);
 }

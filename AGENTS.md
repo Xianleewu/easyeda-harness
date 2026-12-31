@@ -2,10 +2,16 @@
 
 ## Mandatory execution contract
 
-`wf.mjs` is the only entry point for work on a live EasyEDA document. At the start of every
-work turn, run `wf check` and read the emitted `workflow-context.json` before proposing or
-executing edits. The context is the authoritative state packet: document identity, complete
-token coverage, DRC evidence, deviation vector, exact targets, and the next deterministic batch.
+Use `wf.mjs` for live EasyEDA work. Repository maintenance and offline compilation need no live
+document. For session or project discovery, run `node wf.mjs status` (desktop MCP) or
+`node wf.mjs status --gateway` (Run API Gateway MCP). Verify the requested project and document
+UUIDs. Use `wf status --verify` when comparing both transports. A desktop session ID and a Gateway window ID identify different transports. Status reads
+no design source and issues no receipt.
+
+Before planning schematic edits, run `wf lint` on the target page and read the fresh
+`workflow-context.json` for identity, coverage, DRC, deviations and the repair queue. For PCB
+work use `wf check --pcb UUID` and review the captured PCB snapshot. Never use a previous context if capture
+failed. A new preflight is required when a receipt is missing, expired or invalidated.
 
 Before planning any batch, also read `docs/workflow-review-2026-09-15.md`. It is the active
 priority ruling layered on this contract: judge-freeze first (P0), live-for-acceptance-only,
@@ -25,7 +31,7 @@ and no new higher-priority finding. Coordinates, bounding boxes, connectivity, l
 spacing, and rule conformance are determined by code. AI judgment is reserved for circuit intent,
 part choice, and choosing among candidates already proven valid by the deterministic gates.
 
-`wf check` emits a time-limited preflight receipt bound to the active document, stable source,
+`wf lint` emits a time-limited preflight receipt bound to the active document, stable source,
 workflow context, token evidence, and every mandatory rule file. `wf commit`, `wf seed`, and
 `wf api` fail closed when that receipt is absent or stale. Before a source commit, `srccommit`
 builds a source twin from the compiled candidate source and captured live geometry, recovers the
@@ -38,7 +44,7 @@ editing a transform, run `node compile.mjs <transform.mjs>` (with `EASYEDA_ARTIF
 → assertSource → candidate twin → judgeTokens → delivery gate — in under a second with zero
 bridge calls, printing every finding with rule, object, coordinates, and expected-vs-actual,
 plus the pre-write gate verdict. Iterate transform ↔ compile until green with strictly
-decreasing deviation; only then `wf check` → `wf commit`. Candidate defects are never discovered
+decreasing deviation; only then refresh `wf lint` if needed and run `wf commit`. Candidate defects are never discovered
 through wf commit, and candidates are never produced by trial enumeration.
 
 Do not repeatedly inspect screenshots while converging. Read complete source and geometry, apply
@@ -68,7 +74,7 @@ For every schematic or PCB task in this repository, the agent must do all of the
 1. Start from this repository, read this file and the applicable rule documents, then print or inspect
    the current workflow runbook before editing. Do not rely on remembered rules from another session.
 2. Use the repository workflow as the only write path. Existing schematic edits go through
-   `node wf.mjs commit`; checks go through `node wf.mjs check` and final acceptance through
+   `node wf.mjs commit`; schematic checks go through `node wf.mjs lint` and final acceptance through
    `node wf.mjs audit`. PCB work must use the repository's PCB capture/QC/transaction path. If the
    requested edit is not supported, add the missing generic workflow capability first instead of
    bypassing the workflow with an ad-hoc live API write.
@@ -154,24 +160,27 @@ primitive or diagnostic that caused the stall.
 - `docs/pcb-design-rules.md` — generic PCB placement/manufacturing/routing gates, including the
   measured 0.5 mm exception for aligned same-cell passive arrays and the 1.0 mm general clearance.
 
-## Required external skill
+## MCP and live transactions
 
-Install and start the official EasyEDA API Skill first: <https://github.com/easyeda/easyeda-api-skill>.
-It provides the WebSocket bridge + the EasyEDA-side extension. The bridge exposes
-`http://127.0.0.1:49620/execute` (ports `49620-49629`). Open **any** schematic in EasyEDA Pro.
-For a clean-machine installation, Bridge setup, project-private evidence bootstrap, and the supported user paths,
-follow `docs/getting-started.md` (Chinese) or `docs/getting-started.en.md` (English). Run `npm run doctor`
-before diagnosing workflow failures; it distinguishes dependency, API-skill, Bridge, and EasyEDA-window faults.
+The [desktop client](https://prodocs.lceda.cn/cn/api/guide/cli.html) exposes MCP over
+`lceda-pro --mcp stdio`. The [Run API Gateway extension](https://jlc-ext.com/item/oshwhub/run-api-gateway)
+exports a separate service package with `bridge.mjs --mcp-stdio` and the `eda_*` tools.
+The [API skill](https://github.com/easyeda/easyeda-api-skill) v2 is optional reference material.
+Use `EASYEDA_TRANSPORT=desktop` or `gateway` to pin the MCP backend for every live command.
+Both support geometry, lint, guarded edits and readback. Use `npm run doctor` for the selected backend.
+`wf check --drc`, `--netlist` and `--unrouted` are diagnostics only. Never use a diagnostic
+as a receipt or retry an uncertain mutation. Query `wf task <taskId>` for Gateway task status
+and verify the saved source before taking another action. Keep edits behind workflow transactions even when an MCP
+tool supports direct changes. See [setup](docs/getting-started.en.md) or [中文](docs/getting-started.md).
 
 ## Usage
 
 ```bash
 npm ci
 npm run doctor:offline
-node wf.mjs lint                              # live read-only root-cause queue; no screenshot
-npm run live:save                              # capture the open board -> live.json
-node bin/plexus.mjs layout  live.json out.png  # any board -> commercial 2D layout + render + gates
-node bin/plexus.mjs deliver live.json          # deliver the layout to the live EasyEDA document
+node wf.mjs status             # read-only MCP discovery
+node wf.mjs check --drc        # diagnostic only, no receipt
+node wf.mjs lint               # schematic preflight with private evidence
 npm test                                       # run the generic test suite
 ```
 

@@ -1,3 +1,4 @@
+import {fullNetlist} from './editor_checks.mjs';
 // 裁判 harness:取证(桥)→ 打分(纯)→ 证据化报告。零特定电路内容(报告只含匿名规则+证据路径)。
 import { scoreAll } from './commercial_rubric.mjs';
 import { judgeTokens } from './token_conformance.mjs';
@@ -22,9 +23,9 @@ export function judgeBoardTokens(model, { drc, shots = [], nets, ...tokenEvidenc
 }
 
 /* 权威网表 → {designator:{pin:net}}(给 T-ADJACENCY;读真值,API 可达,绝不臆测)。 */
-async function readNetlist({ windowId, port, timeoutMs }) {
+async function readNetlist({ windowId, timeoutMs }) {
 	try {
-		const txt = (await executeCode('try{const f=await eda.sch_ManufactureData.getNetlistFile();return await f.text();}catch(e){return "";}', { windowId, port, timeoutMs })).result;
+		const txt = await fullNetlist({windowId,timeoutMs});
 		if (!txt) return null;
 		const j = JSON.parse(txt), nets = {};
 		for (const [, c] of Object.entries(j.components || {})) {
@@ -49,7 +50,7 @@ function titleBlockBBox(components) {
 	return Number.isFinite(b.minX) ? b : null;
 }
 
-async function runDrc({ windowId, port, timeoutMs = 120000 }) {
+async function runDrc({ windowId, timeoutMs = 120000 }) {
 	const code = `
 const lines=()=>((document.body&&document.body.innerText)||'').split('\\n').filter(x=>/完成设计规则检查|design rule check/i.test(x));
 let changed=false;const observer=new MutationObserver(()=>{changed=true});observer.observe(document.body,{childList:true,subtree:true,characterData:true});
@@ -59,7 +60,7 @@ const body=((document.body&&document.body.innerText)||'');
 return { raw, completion:now.at(-1)||'', fresh:changed&&now.length>0, invoked:true,
   diagnosticText:body.slice(Math.max(0,body.length-30000)) };
 `;
-	const { result } = await executeCode(code, { windowId, port, timeoutMs });
+	const { result } = await executeCode(code, { windowId, timeoutMs });
 	const parsed=evaluateDrcEvidence(result?.raw,{completion:result?.completion,fresh:result?.fresh,invoked:result?.invoked});
 	return { error:parsed.counts?.error??null, warn:parsed.counts?.warning??null, info:parsed.counts?.info??null, evidence:parsed,
 		diagnosticText:result?.diagnosticText||'' };
@@ -93,13 +94,13 @@ export function buildLiveFootprintReadCode(requests) {
 	return `const req=${JSON.stringify(requests)},out=[],libraryCandidates=${candidateResolver},info=await eda.dmt_SelectControl.getCurrentDocumentInfo(),project=String(info?.parentProjectUuid||'');for(const r of req){let f=null,resolvedLibraryUuid='',errors=[];const libs=libraryCandidates(r.libraryUuid,project);for(const lib of libs){try{const candidate=await eda.sys_FileManager.getFootprintFileByFootprintUuid(r.footprintUuid,lib||undefined,'elibz2');if(candidate&&Number.isFinite(candidate.size)&&candidate.size>0){f=candidate;resolvedLibraryUuid=lib;break;}}catch(e){errors.push(String(e))}}if(!f){out.push({...r,verified:false,error:errors.at(-1)||'footprint-file-unavailable'});continue;}const bytes=new Uint8Array(await f.arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));out.push({...r,resolvedLibraryUuid,verified:true,size:f.size,name:f.name||'',type:f.type||'',base64:btoa(binary)});}return out;`;
 }
 
-async function readLiveFootprintEvidence(profiles,{windowId,port,timeoutMs,outDir}){
+async function readLiveFootprintEvidence(profiles,{windowId,timeoutMs,outDir}){
 	const requests=[...new Map((profiles||[]).filter(p=>p?.footprintUuid).map(p=>[String(p.footprintUuid),{
 		footprintUuid:String(p.footprintUuid),libraryUuid:String(p.libraryUuid||''),
 	}])).values()];
 	if(!requests.length)return [];
 	const code=buildLiveFootprintReadCode(requests);
-	const rows=(await executeCode(code,{windowId,port,timeoutMs})).result;
+	const rows=(await executeCode(code,{windowId,timeoutMs})).result;
 	if(!Array.isArray(rows))return requests.map(r=>({...r,verified:false,error:'footprint-query-invalid'}));
 	const dir=path.join(outDir,'live-footprints');mkdirSync(dir,{recursive:true});
 	return rows.map(row=>{
@@ -122,20 +123,20 @@ export function judgeSnapshot(snapshotPath, { drc } = {}) {
 	return judgeBoard(model, { drc, shots: [] });
 }
 
-export async function runLiveJudge({ windowId = '', port = 0, outDir = '.', timeoutMs = 120000,
+export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 120000,
 	moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, adjacency,
 	sheetBounds, titleBlockKeepout, pageClearance, captureCanvas = true, verifiedDrc = null } = {}) {
 	/* Canonical reader merges source NET labels and fails closed if label coverage is unknown. */
-	const model = await readCompleteGeometry({ windowId, port, timeoutMs });
+	const model = await readCompleteGeometry({ windowId, timeoutMs });
 	/* 权威网表(T-ADJACENCY)+ 标题栏真 bbox(器件/标签压标题栏)→ live judge 与 model judge 同等完整,不留瞎区 */
-	const netlist = await readNetlist({ windowId, port, timeoutMs });
+	const netlist = await readNetlist({ windowId, timeoutMs });
 	const nets = netlist?.nets || null;
 	const passiveProfileByRef=new Map((passiveElectricalProfiles||[]).map(profile=>[String(profile?.ref||''),profile]));
 	const passiveFootprintRequests=(model.components||[]).filter(passiveKind).map(component=>({
 		footprintUuid:String((component.attrs||[]).find(a=>a.key==='Footprint')?.value||''),
 		libraryUuid:String(passiveProfileByRef.get(String(component.designator||''))?.libraryUuid||''),
 	}));
-	const liveFootprintSources=await readLiveFootprintEvidence([...(connectorFootprintProfiles||[]),...passiveFootprintRequests],{windowId,port,timeoutMs,outDir});
+	const liveFootprintSources=await readLiveFootprintEvidence([...(connectorFootprintProfiles||[]),...passiveFootprintRequests],{windowId,timeoutMs,outDir});
 	const measuredFootprintProfiles=applyLiveFootprintEvidence(connectorFootprintProfiles,liveFootprintSources);
 	const tb = titleBlockBBox(model.components || []);
 	if (tb) model._titleBlock = tb;
@@ -145,7 +146,7 @@ export async function runLiveJudge({ windowId = '', port = 0, outDir = '.', time
 	const measuredModules=materialize(moduleRegions), measuredCells=materialize(cellRegions);
 	// A workflow that already awaited native DRC may pass that exact verified
 	// evidence. This avoids rerunning the expensive native check in the same batch.
-	const drc = verifiedDrc ? normalizeVerifiedDrc(verifiedDrc) : await runDrc({ windowId, port, timeoutMs });
+	const drc = verifiedDrc ? normalizeVerifiedDrc(verifiedDrc) : await runDrc({ windowId, timeoutMs });
 	const designators=(model.components||[]).map(c=>c.designator).filter(Boolean);
 	const componentNames=(model.components||[]).map(c=>c.name).filter(Boolean);
 	drc.diagnosticRows=attributeDrcRows(parseDrcDiagnosticRows(drc.diagnosticText),{designators,componentNames});
@@ -163,7 +164,7 @@ export async function runLiveJudge({ windowId = '', port = 0, outDir = '.', time
 	const region = captureCanvas ? regionFromParts(model.components || []) : null;
 	if (region) {
 		const out = `${outDir}/judge_region.png`;
-		try { await captureRegion({ windowId, port, region, outFile: out, timeoutMs }); shots.push(out); } catch { /* 截图失败不伪装,留空证据 */ }
+		try { await captureRegion({ windowId, region, outFile: out, timeoutMs }); shots.push(out); } catch { /* 截图失败不伪装,留空证据 */ }
 	}
 	const report = judgeBoardTokens(model, { drc, shots, nets, moduleRegions:measuredModules, cellRegions:measuredCells,
 		placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles:measuredFootprintProfiles, connectorTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, passiveFootprintSources:liveFootprintSources, adjacency, sheetBounds, titleBlockKeepout, pageClearance,

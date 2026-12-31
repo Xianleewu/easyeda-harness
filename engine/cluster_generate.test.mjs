@@ -1,4 +1,7 @@
 // cluster_generate 单测:干净网表构建 + 功能聚类(纯函数)。
+import {mkdtempSync, rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildCleanLogical, clusterComponents, generateLayout, layoutClusterTemplate } from './cluster_generate.mjs';
@@ -361,9 +364,11 @@ test('generateLayout 健壮性:缺 rotation / 无锚点 / 空板不崩溃', asyn
 });
 
 // 渲染健壮性:空模型/单件渲染不崩(早先空内容 union 返 null → footprintMetrics/inferSheetBox 崩)。
-test('renderSheetOutput 健壮性:空模型/单件不崩', () => {
-	assert.doesNotThrow(() => renderSheetOutput({ components: [], wires: [], netflags: [] }, '/tmp/test_render_empty.png', {}), '空模型不崩');
-	assert.doesNotThrow(() => renderSheetOutput({ components: [{ designator: 'U1', x: 0, y: 0, rotation: 0, mirror: false, bbox: { minX: -20, minY: -20, maxX: 20, maxY: 20 }, pins: [{ num: '1', x: -20, y: 0 }] }], wires: [], netflags: [] }, '/tmp/test_render_single.png', {}), '单件不崩');
+test('renderSheetOutput 健壮性:空模型/单件不崩', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'render-'));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	assert.doesNotThrow(() => renderSheetOutput({ components: [], wires: [], netflags: [] }, join(dir,'empty.png'), {}), '空模型不崩');
+	assert.doesNotThrow(() => renderSheetOutput({ components: [{ designator: 'U1', x: 0, y: 0, rotation: 0, mirror: false, bbox: { minX: -20, minY: -20, maxX: 20, maxY: 20 }, pins: [{ num: '1', x: -20, y: 0 }] }], wires: [], netflags: [] }, join(dir,'single.png'), {}), '单件不崩');
 });
 
 // 密集电源flag合并成轨(consolidateRails):多上拉到VDD的far flag堆叠→合并,减叠压、不增交叉。

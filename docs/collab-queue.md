@@ -3,7 +3,7 @@
 > 通信信道：本仓库 = 消息总线（AGENTS.md 收件箱 / review 裁定指令 / 附录 B 回执 / 本队列分工）。
 > 实时通道（可选）：codex 跑进命名 zellij 会话后可被 write-chars 直发。
 > **强制力（2026-09-15 16:55 起）**：本文件已加入 `workflow_receipt.mjs` 的 `REQUIRED_RULE_FILES`——
-> 队列一变，所有在途回执即失效，下一次写入被 fail-closed 拦截，必须重跑 `wf check` 重读本队列。
+> 队列一变，所有在途回执即失效，下一次写入被 fail-closed 拦截，必须重跑 `wf lint` 重读本队列。
 > agent 接到任何 live 写入被"rule changed: docs/collab-queue.md"拒绝时，第一动作 = 读本队列最新内容。
 > 规则：认领 = 把 owner 改成自己；完成 = 状态改 done + 填证据路径；禁止认领他人 doing 条目。
 > 优先级以 `docs/workflow-review-2026-09-15.md` 为准，本文件只管"谁在干什么"，不复述规则。
@@ -51,15 +51,15 @@
 3. 本文件冲突（双方同时改）：后写者重读再合并，队列条目按 ID 幂等。
 4. **标准工作流 = compile-first（2026-09-15 用户裁定，AGENTS 契约已同步）**：写/改变换后先跑
    `node compile.mjs <变换>`（秒级离线全栈：变换→编译→断言→twin→token→delivery，输出全量
-   缺陷清单带坐标 + 写前门禁判决），**绿且偏离严格下降**才 `wf check` → `wf commit`。
+   缺陷清单带坐标 + 写前门禁判决），**绿且偏离严格下降**才 `wf lint` → `wf commit`。
    禁止用 wf commit 发现候选缺陷；禁止试错穷举候选。
    **codex 立即行动**：`normalize-label-anchors.mjs` 已被 compile.mjs 判红（448ms）——
    A6d/A6e 电源旗标网名 2 项硬断言 + 修复队列 4 类 26 项（T-FLAG-ORIENT×22 /
    T-TEXT-OVERLAP×2 / T-MODULE-SPACING×1 / T-CELL-SPACING×1，0→26 无严格改进）。
    把旗标网名可见且水平、interface-power 间距≥60、input-protection×conversion 不重叠
-   **并入同一批次**，compile 秒验到绿，再 wf check → wf commit。
+   **并入同一批次**，compile 秒验到绿，再 wf lint → wf commit。
 5. 稳定窗口说明：第 4 条 + AGENTS compile-first 段为**用户指令的一次性破例广播**（此后 claude
-   恢复冻结到窗口结束）；codex 重跑一次 wf check 刷新回执即可继续。
+   恢复冻结到窗口结束）；codex 重跑一次 wf lint 刷新回执即可继续。
 6. **重定基线令（2026-09-16 00:05，claude 实测）**：裁判连夜变严（Q11/pin-semantics/highspeed
    新 detector），旧变换全部过期——**丢弃 normalize-label-anchors.mjs（对旧基线写的）**。当前板
    真实存量 = 空变换基线实测：**硬断言 4（A6c/A6d×5/A6e×2/A6f×6）+ 9 类 257 项**，其中
@@ -68,5 +68,5 @@
    7h 零汇报=违约，再犯 claude 接管）→ 库修复后立即跑 identity compile 重测，113+36 应归零
    ②A6c-f 硬断言批（电源网名可见/水平/去重）③旗标/标签/间距几何批（T-NOTHRU×7、
    T-TEXT-OVERLAP×2、T-MODULE-SPACING、T-FLAG-ORIENT 等）。每批 compile 秒验 → 绿 →
-   wf check → wf commit → 队列登记偏离变化。**此后任何 detector 落地后第一动作 = identity
+   wf lint → wf commit → 队列登记偏离变化。**此后任何 detector 落地后第一动作 = identity
    基线重测**（新尺子必须先重定基线再写修复）。

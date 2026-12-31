@@ -17,7 +17,12 @@ test('regionFromParts 围住器件且满足 aspect', () => {
 	assert.ok(Math.abs(w / h - 2) < 1e-6); // 满足 aspect
 });
 
-test('listWindows 无桥时 fail-closed(reject)', async () => {
-	// 用极小超时 + 不可能端口,确认抛错而非静默返回空
-	await assert.rejects(() => listWindows({ port: 1, timeoutMs: 10 }), /bridge|not found|fetch|abort|ECONN|timeout/i);
+test('listWindows fails closed when the configured MCP executable is missing', async t => {
+  const previous = process.env.EASYEDA_CLI;
+  process.env.EASYEDA_CLI = '/missing/easyeda-harness/mcp';
+  t.after(()=>{
+    if(previous===undefined) delete process.env.EASYEDA_CLI;
+    else process.env.EASYEDA_CLI=previous;
+  });
+  await assert.rejects(()=>listWindows(),/ENOENT/);
 });

@@ -14,9 +14,14 @@
 
 ## 日常操作
 
+### MCP 工作入口
+
+用 `wf status` 查看会话和工程，用 `wf check --drc` 做单项检查。两者均不签发回执。
+原理图写前取证使用 `wf lint`。写入结果不明时先查 Gateway 任务状态和实际持久化源码。
+
 ### AI 单次命中上下文契约
 
-`wf check` 和 `wf audit` 每次都必须在仓库外生成 `workflow-context.json`。它是下一轮
+`wf lint` 和 `wf audit` 每次都必须在仓库外生成 `workflow-context.json`。它是下一轮
 修复的唯一交接入口，包含活动文档身份、捕获时间、源级状态、原生 DRC 计数、完整
 token 覆盖、按优先级排序的修复队列，以及源文件、完整几何和原始报告路径。聚合型
 检查必须同时给出可定位的器件、引脚、网络、线段、坐标或对象对；只报“若干处错误”
@@ -58,7 +63,7 @@ token 覆盖、按优先级排序的修复队列，以及源文件、完整几�
 
 ```
 node wf.mjs audit              # 源级断言 + 本次原生 DRC；通过不等于完整交付验收
-node wf.mjs check              # 无截图：完整实时几何 token + 原生 DRC
+node wf.mjs lint              # 无截图：完整实时几何 token + 原生 DRC
 node wf.mjs render [out.png]   # 源模型预览，另需真实画布核验
 node wf.mjs commit t_xxx.mjs   # 提交一个纯函数变换
 node restore_src.mjs archive_src_<时间戳>.txt   # 秒级回滚
@@ -88,7 +93,7 @@ node restore_src.mjs archive_src_<时间戳>.txt   # 秒级回滚
 - drop 一个 COMPONENT/WIRE 会级联删其属性、线段和引脚覆盖；虚拟引脚父对象从实际符号读取，不猜 ID 前缀。
 - 未知目标、重复 ID、悬空父对象和坏行在写入前拦截。写前所有源级 finding 均须清零，包括 soft 项。
 - 保存重开后逐记录核对修改值及隐藏绑定；仅允许文档版本字段、记录排序和 ticket 变化。不能只验证删除成功。
-- 大源文件经 bridge 发送时使用 `encodeBridgePayload` 的 ASCII JSON 转义；部分 bridge 版本逐 HTTP 分块解码，会在多字节字符边界引入乱码。发现复读乱码先比较具体记录并核对当前状态，不重交整个布局；不得把乱码加入允许差异。已有分块边界回归测试。
+- 大源文件通过 MCP stdio 传输，复合调用在编辑器内序列化返回值，避免数组摘要丢失引脚和检查明细。发现复读乱码先比较具体记录并核对当前状态，不重交整个布局；不得把乱码加入允许差异。已有分块边界回归测试。
 - 提交末尾实际运行 DRC；重载失败、保存值不同、DRC 非零或未知均不能宣称验证通过。
 - 原始读取的 DOCHEAD 每次会更新 client/updateTime/version；并发修改守卫只排除这三个会话字段，仍校验文档身份和全部电路记录。
 - 导入会归一化浮点坐标、空库属性、属性绘制顺序和派生引脚编号标注位置；复读比较只接受已验证的这些变化。网络名、显示状态、引脚编号、器件参数和非空封装绑定仍严格比较。

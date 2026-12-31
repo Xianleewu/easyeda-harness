@@ -1,3 +1,4 @@
+import {waitForSchematic} from './engine/editor_checks.mjs';
 // Source-only transaction; invoke through wf.mjs so artifacts stay outside the repository.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -84,11 +85,8 @@ async function main() {
   writeFileSync(`archive_src_${stamp}.txt`, before.source);
   console.log(`变换 ${plan.note || ''}: 删 ${compiled.removed.length} 改 ${compiled.edited.length} 新增 ${compiled.added.length}`);
   await guarded(`const current=await eda.sys_FileManager.getDocumentSource(); const stable=${stableSourceContent.toString()}; if(stable(current)!==${JSON.stringify(stableSourceContent(before.source))}) throw new Error('Source changed since snapshot'); {${guard}} if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(compiled.source)})!==true) throw new Error('setDocumentSource failed'); {${guard}} if(await eda.sch_Document.save()!==true) throw new Error('save failed'); return true;`,40000);
-  // Saving resolves before the desktop client has necessarily flushed its
-  // document mutation queue. Closing immediately can reopen the server copy and
-  // resurrect records that were just deleted. Give the official save path time
-  // to settle, then rely on the existing close/reopen/readback verification.
-  await new Promise(resolve => setTimeout(resolve, 3000));
+  // Wait for the editor before closing, then prove persistence by reopening.
+  await waitForSchematic(uuid,{windowId,afterSave:true});
   const tab = await guarded('return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).tabId;',15000);
   if (!tab) throw new Error('保存后没有有效标签 ID');
   const closed = await executeCode(`{${guard}} return await eda.dmt_EditorControl.closeDocument(${JSON.stringify(tab)});`, {timeoutMs:15000});
@@ -97,7 +95,7 @@ async function main() {
   if (typeof opened.result !== 'string' || !opened.result) throw new Error('重开原理图失败');
   const restoreBefore = async reason => {
     await guarded(`if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(before.source)})!==true) throw new Error('rollback setDocumentSource failed'); if(await eda.sch_Document.save()!==true) throw new Error('rollback save failed'); return true;`,40000);
-    await new Promise(resolve => setTimeout(resolve,3000));
+    await waitForSchematic(uuid,{windowId,afterSave:true});
     const rollbackTab = await guarded('return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).tabId;',15000);
     if (!rollbackTab) throw new Error(`提交失败且回滚时没有有效标签: ${reason}`);
     if ((await executeCode(`{${guard}} return await eda.dmt_EditorControl.closeDocument(${JSON.stringify(rollbackTab)});`,{timeoutMs:15000})).result!==true)
@@ -111,7 +109,7 @@ async function main() {
       if(cleanupPlan.pass&&cleanupPlan.drop.size){
         const cleaned=compileSourcePlan(restored.source,cleanupPlan,{pinOwners:restored.pinOwners,componentTypes:restored.componentTypes});
         await guarded(`const current=await eda.sys_FileManager.getDocumentSource(); const stable=${stableSourceContent.toString()}; if(stable(current)!==${JSON.stringify(stableSourceContent(restored.source))}) throw new Error('Rollback residue source changed'); if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(cleaned.source)})!==true) throw new Error('rollback residue cleanup failed'); if(await eda.sch_Document.save()!==true) throw new Error('rollback residue save failed'); return true;`,40000);
-        await new Promise(resolve=>setTimeout(resolve,3000));
+        await waitForSchematic(uuid,{windowId,afterSave:true});
         const cleanupTab=await guarded('return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).tabId;',15000);
         if(!cleanupTab||(await executeCode(`{${guard}} return await eda.dmt_EditorControl.closeDocument(${JSON.stringify(cleanupTab)});`,{timeoutMs:15000})).result!==true)
           throw new Error(`提交失败且回滚残留清理无法关闭文档: ${reason}`);

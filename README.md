@@ -2,8 +2,7 @@
 
 [English](README.en.md)
 
-首次使用请从[安装与首次运行](docs/getting-started.md)开始；它覆盖可复现安装、官方 Bridge、
-EasyEDA 扩展、项目私有证据文件和三种使用路径。
+[安装与首次运行](docs/getting-started.md)介绍桌面 MCP、Run API Gateway 和项目私有证据。
 
 一个**通用、公共的工具**:把**任意** EasyEDA 原理图变成干净、商用级的 2D 布局——像前端设计工作流,
 但面向电路图。**零特定电路内容**——它通过角色与模式适配任意板,绝不硬编码任何特定电路的器件、网名或模块。
@@ -21,16 +20,13 @@ EasyEDA 扩展、项目私有证据文件和三种使用路径。
 ```bash
 npm ci
 npm run doctor:offline
-npm run live:save                              # 捕获打开的板 -> live.json(含引脚电气类型)
-node bin/plexus.mjs audit   live.json          # 商业化布局诊断:6 类(连接/走线/间距/电源地/标注/结构)按严重度量化
-node bin/plexus.mjs qc      live.json          # 网级体检:短路/杂散电源标/畸形线/ERC引脚类型/悬空标
-node bin/plexus.mjs repair  live.json          # 自动修复(删杂散电源短路标/拉直畸形线)并报 DRC 前后
-node bin/plexus.mjs layout  live.json out.png  # 任意板 -> 商用 2D 布局 + 渲染 + 门
-node bin/plexus.mjs deliver live.json          # 投递到 live EasyEDA
-npm test                                       # 通用测试套件
+node wf.mjs status             # 桌面 MCP 读取已有会话、工程和文档
+npm run doctor                 # 检查选中的 MCP 和编辑器连接
+node wf.mjs check --drc        # 当前图页或 PCB 的单项诊断，不签发回执
 ```
 
-已有原理图的受保护实时工作流使用 `wf.mjs`。`lint` 只读并生成绑定当前文档、源码、规则和证据的
+默认优先使用桌面原生 MCP。也可设置 `EASYEDA_TRANSPORT=gateway` 使用扩展 MCP。
+`wf status --verify` 比对两端的工程和文档。已有原理图的受保护实时工作流使用 `wf.mjs`。`lint` 只读并生成绑定当前文档、源码、规则和证据的
 上下文；`compile` 在本地拒绝红候选；不超过 25 个装配器件的小板可用一键轨道：
 
 ```bash
@@ -39,12 +35,8 @@ npm run compile -- /private/transform.mjs
 npm run wf -- quick /private/transform.mjs     # lint → compile → 一次提交 → 一次最终截图审计
 ```
 
-> 体检/修复闭环:`qc` 检测 → `repair` 修复 schematic 层可修缺陷(几何/短路标)+ 报 DRC 前后。
-> ERC 引脚电气类型错标(无源件标 IN、GPIO 标 Undefined)由 `qc` 检出但需在 EasyEDA 符号库编辑器修正
-> —— 引脚电气类型由符号定义,扩展 API 只读不可写。
-
-需先安装并启动官方 [EasyEDA API skill](https://github.com/easyeda/easyeda-api-skill)(WebSocket Bridge +
-EasyEDA 扩展;Bridge 默认 `http://127.0.0.1:49620`,端口 `49620-49629`)。打开**任意**原理图即可。
+只查连接和工程身份时，`status` 无需图纸证据。完整原理图检查用 `wf lint`，PCB 用
+`wf check --pcb UUID`。官方 API Skill v2 提供开发文档，实时服务由桌面客户端或扩展提供。
 
 ## 设计语言
 

@@ -1,3 +1,4 @@
+import {waitForSchematic} from './editor_checks.mjs';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -57,7 +58,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
     for(let attempt=1;attempt<=2;attempt++){
       await ensureOriginalActive();
       await runCode(`${guard}if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(before.source)})!==true)throw Error('rollback source failed');if(await eda.sch_Document.save()!==true)throw Error('rollback save failed');return true;`,{timeoutMs:45000,writeContext:'rollback-transaction'});
-      await new Promise(r=>setTimeout(r,3000));await reload();restored=await read();v=verifyPersistedSource(before.source,restored.source,documentUuid);if(v.pass)break;
+      await waitForSchematic(documentUuid,{afterSave:true});await reload();restored=await read();v=verifyPersistedSource(before.source,restored.source,documentUuid);if(v.pass)break;
     }
     writeFileSync(`${prefix}_rollback.json`,JSON.stringify({reason,verification:v},null,2));
     if(!v.pass)throw Error(`API transaction failed and rollback readback differs: ${reason}`);
@@ -66,7 +67,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
   try{
     const apiResult=(await runCode(`${guard}const originalTab=d.tabId;const value=await(async()=>{${plan.apiCode}})();let current=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(current?.uuid!==${JSON.stringify(documentUuid)}||current.documentType!==1){await eda.dmt_EditorControl.activateDocument(originalTab);for(let i=0;i<10;i++){await new Promise(r=>setTimeout(r,250));current=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(current?.uuid===${JSON.stringify(documentUuid)}&&current.documentType===1)break;}}if(current?.uuid!==${JSON.stringify(documentUuid)}||current.documentType!==1)throw Error('API stage did not restore original schematic');if(await eda.sch_Document.save()!==true)throw Error('API stage save failed');return value;`,{timeoutMs:60000,writeContext:'api-transaction'})).result;
     writeFileSync(`${prefix}_api-result.json`,JSON.stringify(apiResult,null,2));
-    await new Promise(r=>setTimeout(r,1500));
+    await waitForSchematic(documentUuid,{windowId,afterSave:true});
     const staged=await read();writeFileSync(`${prefix}_staged.txt`,staged.source);
     const stageEvidence=await plan.validateStaged(staged.source,apiResult);writeFileSync(`${prefix}_stage-evidence.json`,JSON.stringify(stageEvidence,null,2));
     if(stageEvidence?.pass!==true)throw Error(`API staged semantics failed: ${JSON.stringify(stageEvidence?.errors||[])}`);
@@ -81,7 +82,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
 		writeFileSync(`${prefix}_candidate-preflight.json`,JSON.stringify(candidatePreflight,null,2));
 		if(!candidatePreflight.pass)throw Error(`API candidate preflight failed: ${candidatePreflight.prewriteGate.problems.join('; ')}`);
     await runCode(`${guard}const stable=${stableSourceContent.toString()};const current=await eda.sys_FileManager.getDocumentSource();if(stable(current)!==${JSON.stringify(stableSourceContent(staged.source))})throw Error('staged source changed');if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(compiled.source)})!==true)throw Error('candidate source failed');if(await eda.sch_Document.save()!==true)throw Error('candidate save failed');return true;`,{timeoutMs:45000,writeContext:'api-transaction'});
-    await new Promise(r=>setTimeout(r,3000));await reload();
+    await waitForSchematic(documentUuid,{afterSave:true});await reload();
     const after=await read(),persistence=verifyPersistedSource(compiled.source,after.source,documentUuid),afterAudit=assertSource(after.source,{componentTypes:after.componentTypes});
     writeFileSync(`${prefix}_readback.json`,JSON.stringify({persistence,afterAudit},null,2));
     writeFileSync(`${prefix}_candidate.txt`,compiled.source);

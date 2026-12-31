@@ -22,20 +22,16 @@ content**: it adapts to any board via roles and patterns, never hardcoded device
 ```bash
 npm ci
 npm run doctor:offline
-npm run live:save                              # capture the open board -> live.json (incl. pin electrical types)
-node bin/plexus.mjs qc      live.json          # net QC: shorts / stray power flags / malformed wires / ERC pin types / dangling flags
-node bin/plexus.mjs repair  live.json          # auto-repair (delete stray power-short flags / straighten malformed wires) + report DRC before/after
-node bin/plexus.mjs layout  live.json out.png  # any board -> commercial 2D layout + render + gates
-node bin/plexus.mjs deliver live.json          # deliver to the live EasyEDA document
-npm test                                       # generic test suite
+node wf.mjs status             # desktop MCP session, project and document
+npm run doctor                 # selected MCP and editor readiness
+node wf.mjs check --drc        # diagnostic only, no receipt
 ```
 
-> Detect→repair loop: `qc` detects, `repair` fixes the schematic-layer issues (geometry / short flags) and reports the
-> DRC delta. ERC pin-electrical-type mistypes (passives flagged IN, GPIOs Undefined) are *detected* by `qc` but must be
-> corrected in the EasyEDA symbol library editor — pin electrical type is symbol-defined and read-only via the extension API.
-
-Requires the official [EasyEDA API skill](https://github.com/easyeda/easyeda-api-skill) bridge
-(`http://127.0.0.1:49620`, ports `49620-49629`). Open **any** schematic in EasyEDA Pro.
+Desktop MCP is preferred. Set `EASYEDA_TRANSPORT=gateway` to use the extension MCP.
+Use `wf status --verify` to compare project and document IDs when both are available.
+Discovery requires no design evidence. For schematic preflight run `wf lint` with private
+evidence, then compile offline before `wf commit` and `wf audit`. Use `wf check --pcb UUID`
+for PCB preflight. API Skill v2 provides optional development documentation.
 
 ## Design language
 

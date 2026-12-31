@@ -1,3 +1,4 @@
+import {waitForSchematic} from './editor_checks.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -43,6 +44,7 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
   }
   const saved=await invoke(guard+'return await eda.sch_Document.save();');
   if(saved!==true)throw Error('New devices not saved');
+  await waitForSchematic(documentUuid,{afterSave:true});
   const after=await source();fs.writeFileSync(prefix+'-after.txt',after);
   const ids=new Set(created.map(c=>c.component.primitiveId));
   const filtered=readRecords(after).filter(r=>!ids.has(r.head.id)&&!ids.has(r.atom.parentId)).map(r=>r.raw).join('\n');

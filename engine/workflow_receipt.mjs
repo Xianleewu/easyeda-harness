@@ -39,17 +39,17 @@ export function createWorkflowReceipt({ repo, documentUuid, source, contextText,
 export function verifyWorkflowReceipt(receipt, { repo, documentUuid, source, contextText, tokenEvidenceText, now = Date.now(), maxAgeMs = 60 * 60 * 1000 }) {
   const problems = [];
   if (!receipt || receipt.schema !== 2) problems.push('missing or unsupported receipt');
-  if (receipt?.documentUuid !== documentUuid) problems.push('document UUID changed since wf check');
-  if (receipt?.sourceSha256 !== sha256(stableSourceContent(source || ''))) problems.push('source changed since wf check');
-  if (receipt?.contextSha256 !== sha256(contextText || '')) problems.push('workflow context changed since wf check');
-  if (receipt?.tokenEvidenceSha256 !== sha256(tokenEvidenceText || '')) problems.push('token evidence changed since wf check');
+  if (receipt?.documentUuid !== documentUuid) problems.push('document UUID changed since preflight');
+  if (receipt?.sourceSha256 !== sha256(stableSourceContent(source || ''))) problems.push('source changed since preflight');
+  if (receipt?.contextSha256 !== sha256(contextText || '')) problems.push('workflow context changed since preflight');
+  if (receipt?.tokenEvidenceSha256 !== sha256(tokenEvidenceText || '')) problems.push('token evidence changed since preflight');
   const currentRules = ruleHashes(repo);
   for (const [file, hash] of Object.entries(currentRules)) {
-    if (receipt?.ruleSha256?.[file] !== hash) problems.push(`rule changed since wf check: ${file}`);
+    if (receipt?.ruleSha256?.[file] !== hash) problems.push(`rule changed since preflight: ${file}`);
   }
   const created = Date.parse(receipt?.createdAt || '');
   if (!Number.isFinite(created)) problems.push('receipt timestamp is invalid');
-  else if (now - created > maxAgeMs) problems.push('wf check receipt is older than 60 minutes');
+  else if (now - created > maxAgeMs) problems.push('preflight receipt is older than 60 minutes');
   else if (created - now > 60_000) problems.push('receipt timestamp is in the future');
   return { pass: problems.length === 0, problems };
 }
@@ -82,8 +82,8 @@ export function resolveTokenEvidencePath({ explicitPath = '', receiptPath = '', 
 }
 
 export function loadAndVerifyWorkflowReceipt({ receiptPath, contextPath, tokenEvidencePath, ...state }) {
-  if (!receiptPath) throw new Error('EASYEDA_PREFLIGHT_RECEIPT is required; run wf check before any write');
-  if (!contextPath) throw new Error('EASYEDA_WORKFLOW_CONTEXT is required; run wf check before any write');
+  if (!receiptPath) throw new Error('EASYEDA_PREFLIGHT_RECEIPT is required; run wf lint before a schematic write');
+  if (!contextPath) throw new Error('EASYEDA_WORKFLOW_CONTEXT is required; run wf lint before a schematic write');
   if (!tokenEvidencePath) throw new Error('EASYEDA_TOKEN_EVIDENCE is required for a live source transaction');
   let receipt, contextText, tokenEvidenceText;
   try {
@@ -94,6 +94,6 @@ export function loadAndVerifyWorkflowReceipt({ receiptPath, contextPath, tokenEv
     throw new Error(`Cannot read workflow preflight evidence: ${error.message}`);
   }
   const result = verifyWorkflowReceipt(receipt, { ...state, contextText, tokenEvidenceText });
-  if (!result.pass) throw new Error(`wf check receipt is stale: ${result.problems.join('; ')}`);
+  if (!result.pass) throw new Error(`preflight receipt is stale: ${result.problems.join('; ')}`);
   return result;
 }

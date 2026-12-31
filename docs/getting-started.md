@@ -1,7 +1,9 @@
 # 安装与首次运行
 
-这套工具有两部分：本仓库负责确定性检查、候选编译和受保护写入；官方
-`easyeda-api-skill` 提供 Bridge 与 EasyEDA 端 API Gateway 扩展。只克隆本仓库不能控制 EasyEDA。
+桌面原生 MCP 和 Run API Gateway MCP 都能完成几何取证、DRC、受保护写入和回读。
+默认优先使用桌面端。设置 `EASYEDA_TRANSPORT=desktop` 或 `EASYEDA_TRANSPORT=gateway`
+可固定整个流程的通道。指定通道失败会停止操作。
+[API Skill v2](https://github.com/easyeda/easyeda-api-skill) 是可选的扩展开发文档。
 
 ## 1. 安装本仓库
 
@@ -17,30 +19,57 @@ npm run doctor:offline
 `doctor:offline` 必须显示 Node 和 dependencies 两项均为 `✓`。`npm ci` 是可复现安装入口；
 不要用一个会改写锁文件的 `npm install` 掩盖依赖漂移。
 
-## 2. 安装 Bridge 和 EasyEDA 扩展
+## 2. 选择 MCP 入口
+
+### 查看桌面会话
+
+打开目标工程，运行 `node wf.mjs status`。仓库通过
+[桌面原生 MCP](https://prodocs.lceda.cn/cn/api/guide/cli.html) 启动
+`lceda-pro --mcp stdio`，查询工具和命令定义，复用现有会话读取工程与文档 UUID。
+它不会打开或保存工程、运行 DRC、生成回执，也不会修改 Agent 的 MCP 配置。
+
+- 可执行文件不在 PATH 时，用 `EASYEDA_CLI` 指定绝对路径。多个会话用 `EASYEDA_SESSION_ID` 选择。
+- Linux 客户端通过临时目录下的 Unix 套接字发现已有窗口。隔离 TMPDIR 后若列表为空，检查该目录能否访问当前用户已运行的客户端套接字。
+- 未指定客户端或会话且找不到默认可执行文件时，自动使用 Gateway MCP。会话失效、身份不符或调用失败时直接停止。
+- `EASYEDA_PROJECT_UUID` 和 `EASYEDA_DOCUMENT_UUID` 可用于断言目标。输出的 `transport` 标明实际通道。
+
+### 核对 Gateway 窗口并准备实时事务
+
+1. 在编辑器安装并启用 [Run API Gateway](https://jlc-ext.com/item/oshwhub/run-api-gateway)，允许外部交互。
+2. 从扩展设置的「连接」页导出服务包并解压到 `~/.easyeda-gateway`，或将 `EASYEDA_GATEWAY_DIR` 指向含 `bridge.mjs` 的目录。启动扩展连接。
+3. 执行以下检查。扩展的 MCP 入口为 `node bridge.mjs --mcp-stdio`，可自动启动本地服务。需要手动启动时使用 `npm run bridge`。
 
 ```bash
-git clone https://github.com/easyeda/easyeda-api-skill ~/.local/share/easyeda-api-skill
-npm --prefix ~/.local/share/easyeda-api-skill install
-export EASYEDA_API_SKILL_DIR="$HOME/.local/share/easyeda-api-skill"
-```
-
-在 EasyEDA 中安装并启用
-[API Gateway 扩展](https://jlc-ext.com/item/oshwhub/run-api-gateway)。在一个单独的终端启动 Bridge：
-
-```bash
-cd easyeda-harness
-EASYEDA_API_SKILL_DIR="$HOME/.local/share/easyeda-api-skill" npm run bridge
-```
-
-打开目标原理图，再在另一个终端核验完整链路：
-
-```bash
+export EASYEDA_TRANSPORT=gateway
+node wf.mjs status
 npm run doctor
 ```
 
-五项都为 `✓` 才表示 Node、依赖、API skill、Bridge 和 EasyEDA 窗口均已就绪。Bridge 正常但
-`eda` 为 `✗` 时，问题在 EasyEDA 扩展尚未载入或未连接，不要反复重启 Bridge。
+多窗口时用 `EASYEDA_WINDOW_ID` 指定 Gateway 的 clientId，设置后 `wf status` 也会选择 Gateway。
+桌面 sessionId 和 Gateway clientId 不能互换。用 `node wf.mjs status --verify` 同时核对两端工程和文档 UUID。两端必须可用，任一 UUID 缺失或不一致都会失败。
+`doctor` 检查 Node、依赖、所选 MCP 和编辑器连接。仅检查连接无需 `wf check`。
+
+### 官方检查与项目验收
+
+扩展 MCP 的 `eda_check` 提供 `get_netlist`、`run_drc` 和 `get_unrouted`。
+v2.1.1 的结构化 PCB DRC 摘要最多返回 200 条违规明细。完整验收还需要对象覆盖、
+网表对账、几何规则和保存重开后的源码比对，因此保留 `wf lint` 和 `wf check --pcb UUID`。
+原理图预检统一使用 `wf lint`。单独执行 `wf check` 会提示选择操作。
+
+| 命令 | 作用 |
+|---|---|
+| `wf check --drc` | 查询当前原理图或 PCB 的原生 DRC |
+| `wf check --netlist` | 解析完整的原理图网表并显示规模 |
+| `wf check --unrouted` | 查询 PCB 未布线数量 |
+| `wf task <taskId>` | 查询 Gateway 任务状态，不重发写入 |
+
+前三种诊断不生成写入回执。发现违规、数据不完整或切换图页都会返回非零退出码。
+原理图保存后等待画布一致性和适用的文件落盘屏障。云端工程仍须重开并比对源码。
+Gateway 报超时且有 taskId 时，客户端自动查询一次迟到结果。没有明确结果时先核验持久化状态。
+桌面端超时后操作也可能仍在运行，禁止盲目重试。
+
+MCP 会话在同一进程的连续调用间复用。扩展优先使用工程、检查和视图工具，
+要求同一次调用内核对身份、匹配源码、执行写入或保留完整几何时，通过受控脚本执行。
 
 ## 3. 为每个项目建立私有证据文件
 
@@ -109,7 +138,7 @@ node bin/plexus.mjs deliver live.json
 
 ```text
 在 easyeda-harness 仓库工作。先逐行读取 AGENTS.md 和
-docs/workflow-review-2026-09-15.md，运行 npm run doctor 与 wf lint，
+docs/workflow-review-2026-09-15.md，先用 wf status 核对目标。准备修改原理图时运行 npm run doctor 与 wf lint，
 只从 workflow-context.json 的完整根因队列形成候选。任何 live 写入前必须先通过 compile；
 不得把当前电路的器件、网络或证据提交到公共仓库。
 ```
@@ -117,7 +146,7 @@ docs/workflow-review-2026-09-15.md，运行 npm run doctor 与 wf lint，
 常见问题：
 
 - `npm ci` 失败：锁文件与 `package.json` 不一致，是仓库缺陷，不应改用 `npm install` 绕过。
-- `bridge not found`：运行 `npm run bridge`，或设置 `EASYEDA_API_SKILL_DIR`。
+- `bridge not found`：运行 `npm run bridge`，或检查 `EASYEDA_GATEWAY_DIR` 下的 bridge.mjs。
 - Bridge 正常但无窗口：在 EasyEDA 里载入 API Gateway 扩展并打开原理图。
 - `EASYEDA_TOKEN_EVIDENCE is required`：先生成并填写项目私有证据文件。
 - receipt stale：源码、规则或证据已变化；重新运行 `wf lint`，不要复用旧回执。

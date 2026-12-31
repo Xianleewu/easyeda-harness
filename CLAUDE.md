@@ -21,13 +21,12 @@ Use `AGENTS.md` as the source of truth.
 
 In short:
 
-1. Install/start <https://github.com/easyeda/easyeda-api-skill> for live EasyEDA access; open **any**
-   schematic in EasyEDA Pro.
-2. `npm install`.
-3. `npm run live:save` — capture the open board to `live.json` (works for any board).
-4. `node bin/plexus.mjs layout live.json out.png` — any board → commercial 2D layout + render + gates.
-5. `node bin/plexus.mjs deliver live.json` — deliver the layout to the live EasyEDA document.
-6. `npm test` — run the generic test suite.
+1. Run `npm ci` and `npm run doctor:offline`.
+2. Use `node wf.mjs status` for desktop MCP discovery. Use `node wf.mjs status --gateway`
+   to inspect a Gateway window. Pin the backend with `EASYEDA_TRANSPORT=desktop` or `gateway`. See [installation](docs/getting-started.en.md).
+3. Run `npm run doctor` before live transactions. For schematic work, use `wf lint`,
+   offline compile, `wf commit` and `wf audit` as specified in AGENTS.md.
+4. Run `npm test` for the generic test suite.
 
 ## Generic engines (zero specific-circuit content)
 

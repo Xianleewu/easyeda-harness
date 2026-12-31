@@ -14,11 +14,14 @@ test('judgeBoard 组装证据化报告', () => {
 	assert.match(rep.summary, /block/i);
 });
 
-test('runLiveJudge 无桥 → fail-closed(reject,不伪装绿灯)', async () => {
-	await assert.rejects(
-		() => runLiveJudge({ port: 1, outDir: '/tmp', timeoutMs: 10 }),
-		/bridge|not found|fetch|abort|ECONN|timeout|no EDA window|connect an EDA window/i
-	);
+test('runLiveJudge fails closed when the configured MCP executable is missing', async t => {
+  const previous = process.env.EASYEDA_CLI;
+  process.env.EASYEDA_CLI = '/missing/easyeda-harness/mcp';
+  t.after(()=>{
+    if(previous===undefined) delete process.env.EASYEDA_CLI;
+    else process.env.EASYEDA_CLI=previous;
+  });
+  await assert.rejects(()=>runLiveJudge(),/ENOENT/);
 });
 
 test('judgeSnapshot 读 JSON 离线评分', () => {

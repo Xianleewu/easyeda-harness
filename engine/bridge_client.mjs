@@ -1,34 +1,75 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, realpathSync } from 'node:fs';
 
-const DEFAULT_PORT_MIN = 49620;
-const DEFAULT_PORT_MAX = 49629;
+import { homedir } from 'node:os';
+import path from 'node:path';
 
-export async function findBridge(preferred = Number(process.env.EASYEDA_BRIDGE_PORT || 0), { timeoutMs = 1200 } = {}) {
-	const ports = [];
-	if (preferred > 0) ports.push(preferred);
-	for (let p = DEFAULT_PORT_MIN; p <= DEFAULT_PORT_MAX; p++) if (p !== preferred) ports.push(p);
-	for (const port of ports) {
-		try {
-			const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(timeoutMs) });
-			const health = await r.json();
-			if (health.service === 'easyeda-bridge') return { port, base: `http://127.0.0.1:${port}`, health };
-		} catch {}
-	}
-	throw new Error(`EasyEDA bridge service not found on ports ${DEFAULT_PORT_MIN}-${DEFAULT_PORT_MAX}`);
+import {backendFor,withEditor} from './editor_mcp.mjs';
+export {gatewayPath} from './editor_mcp.mjs';
+
+const readActions = new Set([
+  'eda_project.get_status','eda_project.list_projects','eda_check.get_netlist',
+  'eda_check.run_drc','eda_check.get_unrouted','eda_schematic.get_snapshot',
+  'eda_pcb.get_snapshot','eda_pcb.get_stackup','eda_library.get_source',
+]);
+const transactionActions = new Map([
+  ['eda_project.create_project','api-transaction'],['eda_project.save_document','api-transaction'],
+  ['eda_project.close_document','api-transaction'],['eda_project.open_page','api-transaction'],
+  ['eda_schematic.set_page_size','api-transaction'],['eda_pcb.import_changes','pcb-transaction'],
+  ['eda_pcb.set_layers','pcb-transaction'],['eda_pcb.set_stackup','pcb-transaction'],
+]);
+const readMethods = new Set(['sys_Environment.isOnlineMode','dmt_Team.getAllTeamsInfo',
+  'dmt_Project.getAllProjectsUuid','dmt_SelectControl.getCurrentDocumentInfo',
+  'dmt_Board.getAllBoardsInfo','sys_FileManager.getDocumentSource']);
+
+export function callGateway(tool,args={},timeoutMs=120000,writeContext='') {
+  const action=tool+'.'+args.action;
+  if (!(tool==='eda_context' || tool==='eda_api' || tool==='eda_task' ||
+      (tool==='eda_call' && readMethods.has(args.className+'.'+args.method)) ||
+      readActions.has(action) || (writeContext && transactionActions.get(action)===writeContext)))
+    throw Error('LIVE_WRITE_BLOCKED: unsupported or unauthorized Gateway action');
+  if (transactionActions.has(action) && !args.window) throw Error('Gateway write requires a pinned window');
+  if (args.window?.startsWith('desktop:')) throw Error('Gateway action requires a Gateway clientId');
+  return withEditor('gateway',async ({call})=>decodeGatewayReply(await call(tool,args,timeoutMs)));
 }
 
-export async function listEdaWindows({ port = 0, timeoutMs = 3000 } = {}) {
-	const bridge = await findBridge(port, { timeoutMs });
-	const r = await fetch(`${bridge.base}/eda-windows`, { signal: AbortSignal.timeout(timeoutMs) });
-	const windows = await r.json();
-	return { bridge, windows };
+export function runtimeWindows(context) {
+  return (context.windows ?? [context.window]).filter(w=>w?.online && w.consumer===true && w.clientId)
+    .map(w=>({...w,connected:true,windowId:w.clientId}));
 }
 
-// Some bridge versions decode each HTTP chunk separately. ASCII JSON keeps a
-// split UTF-8 sequence from silently corrupting document text at that boundary.
-export function encodeBridgePayload(payload) {
-	return JSON.stringify(payload).replace(/[^\x00-\x7f]/g, c =>
-		'\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+async function connected(editor,timeoutMs) {
+  if(editor.gateway) return runtimeWindows(await editor.call('eda_context',{},timeoutMs));
+  const sessions=await editor.command('session.list',{},timeoutMs);
+  if(!Array.isArray(sessions))throw Error('Invalid desktop MCP session list');
+  return sessions.filter(s=>s.status==='alive' && s.sessionId!=null)
+    .map(s=>({connected:true,windowId:'desktop:'+s.sessionId,sessionId:s.sessionId,mode:s.mode,origin:s.origin}));
+}
+
+function describe(editor,windows) {
+  return {health:{service:editor.gateway?'gateway-mcp':'desktop-mcp',
+    edaConnected:windows.length>0,edaWindowCount:windows.length}};
+}
+
+export async function listEdaWindows({timeoutMs=15000}={}) {
+  return withEditor(backendFor(),async editor=>{
+    const windows=await connected(editor,timeoutMs);
+    return {bridge:describe(editor,windows),windows};
+  });
+}
+
+function selectedWindow(windows,windowId) {
+  const matches=windows.filter(w=>!windowId||w.windowId===windowId);
+  if (matches.length!==1) throw Error('MCP_WINDOW_REQUIRED: select one connected target with wf status');
+  return matches[0];
+}
+
+export function decodeGatewayReply(data, root = path.join(homedir(), '.config/easyeda-gateway/blobs')) {
+	if (data?.__largeResult !== true) return data;
+	const file = realpathSync(data.path);
+	if (path.dirname(file) !== realpathSync(root)) throw Error('GATEWAY_BLOB_OUTSIDE_ROOT');
+	const bytes = readFileSync(file);
+	if (bytes.length !== data.bytes) throw Error('GATEWAY_BLOB_SIZE_MISMATCH');
+	return JSON.parse(bytes.toString('utf8'));
 }
 
 const WRITE_CONTEXTS = new Set([
@@ -37,10 +78,18 @@ const WRITE_CONTEXTS = new Set([
 ]);
 
 const MUTATION_SIGNATURES = [
+  /\b(?:sch|pcb)_Source\w*\.(?:add|remove|replace|update|set|create|delete|modify)\w*\s*\(/,
+  /\bpcb_Document\.(?:startAutoRouting|cancelAutoJob)\s*\(/,
+ /\bpcb_Drc\.(?:create|modify|delete|add|remove)\w*\s*\(/,
+ /\b(?:pcb_Layer\.setTheNumberOfCopperLayers|pcb_PrimitivePour\.rebuildAllCopperRegions)\s*\(/,
+	/\bpcb_Document\.(?:beginCommandGroup|commitCommandGroup|rollbackCommandGroup|undoLastCommandGroup|redoLastCommandGroup)\s*\(/,
 	/\bsetDocumentSource\s*\(/,
-	/\bsch_Document\.save\s*\(/,
-	/\b(?:sch|pcb)_Primitive[A-Za-z0-9_]*\.(?:create|delete|modify|update)\s*\(/,
-	/\bdmt_(?:Schematic|Pcb|Board)[A-Za-z0-9_]*\.(?:create|delete|copy|modify|update|rename)\s*\(/,
+	/\b(?:sch|pcb)_Document\.save\s*\(/,
+	/\bpcb_Document\.(?:importChanges|autoRouting|clearRouting|importAutoRouteJsonFile|importAutoRouteSesFile)\s*\(/,
+	/\b(?:sch|pcb)_Primitive[A-Za-z0-9_]*\.(?:create|delete|modify|update)\w*\s*\(/,
+	/\bdmt_(?:Schematic|Pcb|Board)[A-Za-z0-9_]*\.(?:create|delete|copy|modify|update|rename)\w*\s*\(/,
+	/\bdmt_Project\.(?:create|delete|copy|modify|update|rename|move)[A-Za-z0-9_]*\s*\(/,
+	/\bsys_FileManager\.(?:importProjectByProjectFile|importLibrary)\s*\(/,
 	/\blib_[A-Za-z0-9_]+\.(?:create|copy|delete|modify|updateDocumentSource)\s*\(/,
 ];
 
@@ -67,28 +116,37 @@ export function assertBridgeWindow(requestedWindowId, body) {
 	return actual;
 }
 
-export async function executeCode(code, {
-	port = Number(process.env.EASYEDA_BRIDGE_PORT || 0),
-	windowId = process.env.EASYEDA_WINDOW_ID || '',
-	timeoutMs = 120000,
-	writeContext = '',
-} = {}) {
-	assertBridgeWriteAuthorized(code, writeContext);
-	const bridge = await findBridge(port, { timeoutMs });
-	const payload = { code: String(code || '').replace(/^\uFEFF/, '') };
-	if (windowId) payload.windowId = windowId;
-	const resp = await fetch(`${bridge.base}/execute`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json', connection: 'close' },
-		body: encodeBridgePayload(payload),
-		signal: AbortSignal.timeout(timeoutMs),
-	});
-	const body = await resp.json();
-	if (!resp.ok || body.success === false) {
-		throw new Error(`EXEC_FAIL: ${JSON.stringify(body)}`);
-	}
-	assertBridgeWindow(windowId, body);
-	return { bridge, body, result: body.result };
+// Composite operations keep their source/identity guards inside one editor
+// invocation. A JSON envelope prevents Gateway array summaries from silently
+// discarding pins, attributes or DRC rows.
+export async function executeCode(code,{
+  windowId=process.env.EASYEDA_WINDOW_ID||'',timeoutMs=120000,writeContext='',
+}={}) {
+  const {mutating}=assertBridgeWriteAuthorized(code,writeContext);
+  const requested=windowId || process.env.EASYEDA_WINDOW_ID ||
+    (process.env.EASYEDA_SESSION_ID?'desktop:'+process.env.EASYEDA_SESSION_ID:'');
+  return withEditor(backendFor(requested),async editor=>{
+    const win=selectedWindow(await connected(editor,timeoutMs),requested);
+    const id=win.windowId;
+    const script=String(code||'').replace(/^\uFEFF/,'');
+    const method=/^\s*return await eda\.(\w+)\.(\w+)\(\);?\s*$/.exec(script);
+    let value;
+    if(editor.gateway && method && readMethods.has(method[1]+'.'+method[2]) &&
+       method[1]!=='sys_FileManager') {
+      value=decodeGatewayReply(await editor.call('eda_call',{window:id,className:method[1],method:method[2],args:[]},timeoutMs));
+    } else {
+      const wrapped=`const value=await(async()=>{\n${script}\n})();return {workflowResponse:true,json:JSON.stringify({value})};`;
+      const reply=editor.gateway ?
+        decodeGatewayReply(await editor.call('eda_script',{window:id,intent:mutating?writeContext:'Workflow inspection',code:wrapped},timeoutMs)) :
+        await editor.command('invoke',{session:id.slice('desktop:'.length),code:wrapped,timeout:timeoutMs},timeoutMs+1500);
+      if(reply?.workflowResponse!==true || typeof reply.json!=='string') throw Error('MCP_INVALID_SCRIPT_RESPONSE');
+      try { value=JSON.parse(reply.json).value; }
+      catch { throw Error('MCP_TRUNCATED_SCRIPT_RESPONSE'); }
+    }
+    const body={success:true,windowId:id,result:value};
+    assertBridgeWindow(requested,body);
+    return {bridge:describe(editor,[win]),body,result:value};
+  });
 }
 
 export async function executeJsFile(jsFile, options = {}) {
@@ -104,7 +162,7 @@ export async function saveJsonResult({ jsFile, outFile, ...options }) {
 
 export async function saveImageResult({ jsFile, outFile, ...options }) {
 	const { result } = await executeJsFile(jsFile, options);
-	if (!result?.b64) throw new Error(`NO_IMAGE_B64: ${JSON.stringify(result)}`);
+	if (!result?.b64) throw new Error('NO_IMAGE_B64');
 	writeFileSync(outFile, Buffer.from(result.b64, 'base64'));
 	return { type: result.type || '', size: result.size || 0, outFile };
 }

@@ -1,6 +1,7 @@
+import {detailedPcbFindings} from './editor_checks.mjs';
 import { writeFileSync } from 'node:fs';
 import { executeCode } from './bridge_client.mjs';
-import { boardFromOutlineSource, flattenPcbDrc } from './pcb_placement_qc.mjs';
+import { boardFromOutlineSource } from './pcb_placement_qc.mjs';
 
 const round = value => Number.isFinite(Number(value)) ? Math.round(Number(value) * 1000) / 1000 : value;
 
@@ -18,16 +19,16 @@ export function extractBoardOutlineSources(source) {
 	return found;
 }
 
-export async function ensureActivePcb({ windowId = '', port = 0, pcbUuid = '', timeoutMs = 30000 } = {}) {
-	const read = async () => (await executeCode('return await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(()=>null);', { windowId, port, timeoutMs })).result;
+export async function ensureActivePcb({ windowId = '', pcbUuid = '', timeoutMs = 30000 } = {}) {
+	const read = async () => (await executeCode('return await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(()=>null);', { windowId, timeoutMs })).result;
 	let doc = await read();
 	if (doc?.documentType === 3 && (!pcbUuid || doc.uuid === pcbUuid)) return doc;
 	const inferred = pcbUuid || (doc?.documentType === 15 && String(doc.uuid || '').startsWith('2d-') ? String(doc.uuid).slice(3) : '');
 	if (!inferred) throw new Error(`Active document is not a PCB and no PCB UUID was supplied: ${JSON.stringify(doc)}`);
 	let tabId = doc?.parentProjectUuid ? `${inferred}@${doc.parentProjectUuid}` : '';
-	if (!tabId) tabId = (await executeCode(`return await eda.dmt_EditorControl.openDocument(${JSON.stringify(inferred)});`, { windowId, port, timeoutMs })).result;
+	if (!tabId) tabId = (await executeCode(`return await eda.dmt_EditorControl.openDocument(${JSON.stringify(inferred)});`, { windowId, timeoutMs })).result;
 	if (!tabId) throw new Error(`Cannot open PCB ${inferred}`);
-	await executeCode(`await eda.dmt_EditorControl.activateDocument(${JSON.stringify(tabId)});return true;`, { windowId, port, timeoutMs });
+	await executeCode(`await eda.dmt_EditorControl.activateDocument(${JSON.stringify(tabId)});return true;`, { windowId, timeoutMs });
 	doc = await read();
 	if (doc?.documentType !== 3 || doc.uuid !== inferred) throw new Error(`PCB activation failed: ${JSON.stringify(doc)}`);
 	return doc;
@@ -50,13 +51,15 @@ for(const c of await eda.pcb_PrimitiveComponent.getAll()){
  }
 }
 const source=await eda.sys_FileManager.getDocumentSource();
-const drc=await eda.pcb_Drc.check(true,false,true);
+const drc=await eda.pcb_Drc.checkDetailed({includeGroups:false});
 return {document:d,components,designators,source,drc};`;
 
-export async function capturePcbSnapshot({ windowId = '', port = 0, pcbUuid = '', timeoutMs = 120000, outFile = '' } = {}) {
-	const document = await ensureActivePcb({ windowId, port, pcbUuid, timeoutMs });
-	const { result } = await executeCode(LIVE_CODE, { windowId, port, timeoutMs });
-	const outlineSources = extractBoardOutlineSources(result.source);
+export async function capturePcbSnapshot({ windowId = '', pcbUuid = '', timeoutMs = 120000, outFile = '' } = {}) {
+	const document = await ensureActivePcb({ windowId, pcbUuid, timeoutMs });
+	const { result } = await executeCode(LIVE_CODE, { windowId, timeoutMs });
+	if(result.document?.uuid!==document.uuid || result.document?.parentProjectUuid!==document.parentProjectUuid)
+    throw Error('PCB changed during snapshot');
+  const outlineSources = extractBoardOutlineSources(result.source);
 	const boards = outlineSources.map(boardFromOutlineSource).filter(Boolean);
 	if (boards.length !== 1) throw new Error(`Expected exactly one supported PCB outline, found ${boards.length}`);
 	const snapshot = {
@@ -73,7 +76,7 @@ export async function capturePcbSnapshot({ windowId = '', port = 0, pcbUuid = ''
 			x: round(item.x), y: round(item.y),
 			bbox: item.bbox && Object.fromEntries(Object.entries(item.bbox).map(([key, value]) => [key, round(value)])),
 		})),
-		drc: { findings: flattenPcbDrc(result.drc) },
+		drc: { findings: detailedPcbFindings(result.drc) },
 	};
 	if (outFile) writeFileSync(outFile, JSON.stringify(snapshot, null, 2), 'utf8');
 	return snapshot;

@@ -1,6 +1,7 @@
+import {captureGatewayRegion} from './mcp_view.mjs';
 // 可复用多窗口桥工具:窗口枚举/定向/激活/截图/读几何 + 区域计算。
 // 操作配方见记忆 eda-api-capability-map。零特定电路内容。
-import { findBridge, listEdaWindows, executeCode } from './bridge_client.mjs';
+import { listEdaWindows, executeCode } from './bridge_client.mjs';
 import { fillVisibleAttrBBoxes } from './eda_transform.mjs';
 import { enrichNetLabels, assertNetLabelCoverage } from './source_labels.mjs';
 
@@ -82,13 +83,13 @@ for (const o of await eda.sch_PrimitiveRectangle.getAll()) {
 return { components, netflags, wires, texts, rectangles, sheetEvidence };
 `;
 
-export async function listWindows({ port = 0, timeoutMs = 3000 } = {}) {
-	const { windows } = await listEdaWindows({ port, timeoutMs });
+export async function listWindows({ timeoutMs = 3000 } = {}) {
+	const { windows } = await listEdaWindows({ timeoutMs });
 	return windows;
 }
 
-export async function readGeometry({ windowId = '', port = 0, timeoutMs = 120000 } = {}) {
-	const { result } = await executeCode(SNAPSHOT_CODE, { windowId, port, timeoutMs });
+export async function readGeometry({ windowId = '', timeoutMs = 120000 } = {}) {
+	const { result } = await executeCode(SNAPSHOT_CODE, { windowId, timeoutMs });
 	/* Node 侧后处理:EDA 未返回 attr bbox 时按字串估算兜底,DR4/DR5 检查才有数据可查。
 	 * TODO(calibration): 估算 bbox 待 live 标定钉死字宽公式 */
 	if (result && result.components) result.components = fillVisibleAttrBBoxes(result.components);
@@ -98,22 +99,23 @@ export async function readGeometry({ windowId = '', port = 0, timeoutMs = 120000
 /* Canonical live geometry for every quality gate. readGeometry alone is intentionally incomplete:
  * the EasyEDA runtime omits wire-attached NET attributes. This function merges document-source
  * labels and fails closed when their coverage cannot be proved. */
-export async function readCompleteGeometry({ windowId = '', port = 0, timeoutMs = 120000 } = {}) {
-	const raw = await readGeometry({ windowId, port, timeoutMs });
+export async function readCompleteGeometry({ windowId = '', timeoutMs = 120000 } = {}) {
+	const raw = await readGeometry({ windowId, timeoutMs });
 	const { result: source } = await executeCode(
 		'return await eda.sys_FileManager.getDocumentSource();',
-		{ windowId, port, timeoutMs },
+		{ windowId, timeoutMs },
 	);
 	const model = enrichNetLabels(raw, source);
 	model._labelCoverage = assertNetLabelCoverage(model, source);
 	return model;
 }
 
-export async function activatePage({ windowId = '', port = 0, tabId }) {
-	await executeCode(`await eda.dmt_EditorControl.activateDocument(${JSON.stringify(tabId)}); return true;`, { windowId, port });
+export async function activatePage({ windowId = '', tabId }) {
+	await executeCode(`await eda.dmt_EditorControl.activateDocument(${JSON.stringify(tabId)}); return true;`, { windowId });
 }
 
-export async function captureRegion({ windowId = '', port = 0, region, outFile, timeoutMs = 120000 }) {
+export async function captureRegion({ windowId = '', region, outFile, timeoutMs = 120000 }) {
+	if(await captureGatewayRegion({windowId,region,outFile,timeoutMs,documentUuid:process.env.EASYEDA_DOCUMENT_UUID}))return {outFile};
 	const { left, right, top, bottom } = region;
 	const code = `
 const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(()=>null);
@@ -126,7 +128,7 @@ const buf = await blob.arrayBuffer(); const bytes = new Uint8Array(buf);
 let bin=''; const ch=0x8000; for(let i=0;i<bytes.length;i+=ch) bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+ch));
 return { type:blob.type, size:bytes.length, b64:btoa(bin) };
 `;
-	const { result } = await executeCode(code, { windowId, port, timeoutMs });
+	const { result } = await executeCode(code, { windowId, timeoutMs });
 	if (!result || !result.b64) throw new Error(`captureRegion 无图: ${JSON.stringify(result)}`);
 	const { writeFileSync } = await import('node:fs');
 	writeFileSync(outFile, Buffer.from(result.b64, 'base64'));
