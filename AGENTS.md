@@ -115,6 +115,20 @@ For every schematic or PCB task in this repository, the agent must do all of the
 This charter is a hard gate. If current repository tests or the workflow contradict the rulebook, fix
 that inconsistency before modifying the user's document.
 
+### Learn from each board
+
+Read the recent local hints in `node wf.mjs runbook` at the start. The CLI records
+timing and outcomes automatically. At a stall or handoff, run `node wf.mjs efficiency --days 7`
+once. Audit and review print one project hint on stderr when enough history exists.
+Separate slow editor calls, gaps between commands and repeated failed candidates.
+Treat an identical capture as a reason to consider batching, never as a reusable receipt.
+
+For a recurring rule, rollback or costly step, reproduce it with a generic fixture,
+improve the corresponding primitive or diagnostic and add a regression test. Compare
+call counts and timings under the same gates, record the reusable lesson here or in
+the relevant guide, and give the user the measured change and remaining uncertainty.
+Keep traces and project examples private. See [measurement and privacy](docs/getting-started.en.md#efficiency).
+
 ### Efficiency objective (Goal 2)
 
 The workflow must save engineering time. Treat repeated bridge calls, screenshots, one-object repair

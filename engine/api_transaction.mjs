@@ -1,3 +1,4 @@
+import {trackOutcome,trackRollback,timed} from './efficiency.mjs';
 import {waitForSchematic} from './editor_checks.mjs';
 import {mkdirSync,renameSync,unlinkSync,writeFileSync,readFileSync} from 'node:fs';
 import path from 'node:path';
@@ -99,12 +100,13 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
   const beforeEvidence=plan.tokenEvidenceBefore??evidence;
   const beforeSourceAudit=assertSource(before.source,{componentTypes:before.componentTypes});
   const stamp=new Date().toISOString().replace(/[:.]/g,'-'),prefix=path.join(outDir,`api_${stamp}`);
-  const judge=async(outDir,evidence)=>{
+  const judge=async(phase,evidence)=>{
+    const outDir=prefix+'_'+phase;
     const bound=await readAcrossReconnect({windowId,document:initial,expectedSource:currentSource,
-      read:id=>runLiveJudge({windowId:id,outDir,captureCanvas:false,...evidence})});
+      read:id=>runLiveJudge({...evidence,phase,windowId:id,outDir,captureCanvas:false,readBinding:{document:initial,expectedSource:currentSource}})});
     windowId=bound.windowId;return bound.value;
   };
-  const beforeGate=await judge(`${prefix}_before`,beforeEvidence);
+  const beforeGate=await judge('before',beforeEvidence);
   if(typeof plan.simulateStaged==='function'){
     const offline=await prepareOfflineApiCandidate(plan,{baselineSource:before.source,baselineReport:beforeGate,
       componentTypes:before.componentTypes,pinOwners:before.pinOwners});
@@ -135,6 +137,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
       if(v.pass)break;
     }
     writeFileSync(`${prefix}_rollback.json`,JSON.stringify({reason,verification:v},null,2));
+    trackRollback(v.pass);
     if(!v.pass)throw Error(`API transaction failed and rollback readback differs: ${reason}`);
     throw Error(`${reason}; rolled back and verified`);
   };
@@ -142,7 +145,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
   try{
     for(let index=0;index<apiBatches.length;index++){
       const batch=apiBatches[index];
-      const value=(await runCode(`${guard}const originalTab=d.tabId;const value=await(async()=>{${batch.code}})();${restoreCode};if(await eda.sch_Document.save()!==true)throw Error('API batch save failed');return value;`,{timeoutMs:20000,writeContext:'api-transaction'})).result;
+      const value=(await timed('apiBatch',()=>runCode(`${guard}const originalTab=d.tabId;const value=await(async()=>{${batch.code}})();${restoreCode};if(await eda.sch_Document.save()!==true)throw Error('API batch save failed');return value;`,{timeoutMs:20000,writeContext:'api-transaction'}))).result;
       apiBatchResults.push({name:batch.name,value});
       const checkpoint=(await runCode(`${guard}return await eda.sys_FileManager.getDocumentSource();`,{timeoutMs:15000})).result;
       checkSourceIdentity(checkpoint,documentUuid);
@@ -178,7 +181,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
     const candidateAudit=assertSource(compiled.source,{componentTypes:transactionComponentTypes});
     if(candidateAudit.hard>beforeSourceAudit.hard)throw Error(`source hard findings regressed ${beforeSourceAudit.hard} -> ${candidateAudit.hard}`);
 		const afterEvidence=sourcePlan.tokenEvidenceAfter??plan.tokenEvidenceAfter??evidence;
-		const stagedGate=await judge(`${prefix}_staged`,beforeEvidence);
+		const stagedGate=await judge('staged',beforeEvidence);
 		const candidatePreflight=await runCandidatePreflight({candidateSource:compiled.source,baselineSource:staged.source,plan:sourcePlan,
 			baselineReport:stagedGate,gateBaselineReport:beforeGate,tokenEvidence:afterEvidence,componentTypes:transactionComponentTypes,pinOwners:transactionPinOwners});
 		writeFileSync(`${prefix}_candidate-preflight.json`,JSON.stringify(candidatePreflight,null,2));
@@ -193,7 +196,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
     writeFileSync(`${prefix}_readback.txt`,after.source);
     if(!persistence.pass)throw Error(`persisted candidate differs in ${persistence.findings.length} records`);
     if(afterAudit.hard>beforeSourceAudit.hard)throw Error(`persisted hard findings regressed ${beforeSourceAudit.hard} -> ${afterAudit.hard}`);
-    const afterGate=await judge(`${prefix}_after`,afterEvidence);
+    const afterGate=await judge('after',afterEvidence);
     const gate=evaluateDeliveryGate(afterGate,{before:beforeGate,repair:true});
 		const report={document:initial,windowId,note:plan.note,stage:plan.stage,apiResult,stageEvidence,beforeSourceAudit,candidateAudit,candidatePreflight,afterAudit,persistence,beforeGate,afterGate,gate};
     writeFileSync(`${prefix}_report.json`,JSON.stringify(report,null,2));writeFileSync(path.join(outDir,'last-api-transaction.json'),JSON.stringify(report,null,2));writeFileSync(path.join(outDir,'last_commit_after.txt'),after.source);
@@ -201,8 +204,10 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
     if(sourcePlan.tokenEvidenceAfter??plan.tokenEvidenceAfter)
       persistSuccessfulTokenEvidence(process.env.EASYEDA_TOKEN_EVIDENCE,afterEvidence,{gate});
     console.log(`API transaction passed: ${plan.stage.name}; deviations ${gate.beforeDeviationCount} -> ${gate.afterDeviationCount}`);
+    trackOutcome('persisted');
     return report;
   }catch(e){
+    trackRollback(false);
     if(e.rejectedReadbacks?.length)writeFileSync(`${prefix}_rejected.json`,JSON.stringify(e.rejectedReadbacks));
     let apiRollback={attempted:0,results:[],error:''};
     try{
@@ -231,6 +236,7 @@ export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='
         reconciled=await read();verification=verifyPersistedSource(before.source,reconciled.source,documentUuid);
       }
       writeFileSync(`${prefix}_rollback.json`,JSON.stringify({reason,verification,mode:'declared-api-rollback'},null,2));
+      trackRollback(verification.pass);
       if(verification.pass)throw Error(`${reason}; declared API rollback reloaded and verified`);
     }
     await restore(reason);

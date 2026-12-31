@@ -1,3 +1,4 @@
+import {timed} from './efficiency.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -26,7 +27,7 @@ export async function captureVisualMatrix({ plan, outDir, capture, read = readFi
 	for (const target of plan) {
 		const outFile = path.join(outDir, target.file);
 		try {
-			await capture({region:target.region, outFile});
+			await timed('canvas',()=>capture({region:target.region,outFile}));
 			const bytes = read(outFile);
 			if (!bytes.length) throw new Error('empty canvas image');
 			images.push({id:target.id, path:outFile, region:target.region,

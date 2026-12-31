@@ -3,6 +3,7 @@
 [English](README.en.md)
 
 [安装与首次运行](docs/getting-started.md)介绍桌面 MCP、Run API Gateway 和项目私有证据。
+用 `node wf.mjs efficiency` [复盘画板耗时、重复取证和回滚](docs/getting-started.md#efficiency)。
 
 一个**通用、公共的工具**:把**任意** EasyEDA 原理图变成干净、商用级的 2D 布局——像前端设计工作流,
 但面向电路图。**零特定电路内容**——它通过角色与模式适配任意板,绝不硬编码任何特定电路的器件、网名或模块。

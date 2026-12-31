@@ -1,3 +1,4 @@
+import {trackDocument,timed,trackCapture} from './efficiency.mjs';
 import {detailedPcbFindings} from './editor_checks.mjs';
 import {routeLines} from './pcb_route_limits.mjs';
 import { writeFileSync } from 'node:fs';
@@ -18,6 +19,28 @@ export function assertPcbProject(doc, pcbUuid, projectUuid) {
 	if(!projectUuid)return;
 	if(doc?.documentType!==3||doc.uuid!==pcbUuid||doc.parentProjectUuid!==projectUuid)
 		throw Error('Active PCB does not match the explicit project and board');
+}
+
+// Explicit targets must already be active. Keep the unbound discovery path
+// separate so only that path can open or activate a document.
+export async function probePcb({windowId,pcbUuid,projectUuid},run=executeCode){
+ const options={windowId,timeoutMs:15000};
+ if(!projectUuid){
+  const {result}=await run('return await eda.dmt_Board.getAllBoardsInfo();',options);
+  return result?.some(b=>b.pcb?.uuid===pcbUuid)?{windowId}:null;
+ }
+ const {result}=await run(`
+ const check=${assertPcbProject.toString()};
+ const pcb=${JSON.stringify(pcbUuid)},project=${JSON.stringify(projectUuid)};
+ const first=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+ check(first,pcb,project);
+ const found=(await eda.dmt_Board.getAllBoardsInfo()).some(b=>b.pcb?.uuid===pcb);
+ const active=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+ check(active,pcb,project);
+ if(first.tabId!==active.tabId)throw Error('PCB tab changed during discovery');
+ return {found,active};`,options);
+ assertPcbProject(result?.active,pcbUuid,projectUuid);
+ return result.found===true?{windowId,active:result.active}:null;
 }
 
 export function extractBoardOutlineSources(source) {
@@ -72,7 +95,7 @@ export const readComponentGeometryCode=id=>'const ids='+JSON.stringify([id])+';'
 
 export async function readPcbBatches(document,read,batchSize=10){
  if(!Number.isInteger(batchSize)||batchSize<1)throw Error('Invalid PCB read batch size');
- const guard=IDENTITY+`if(d.uuid!==${JSON.stringify(document.uuid)}||d.parentProjectUuid!==${JSON.stringify(document.parentProjectUuid)})throw Error('PCB window changed');`;
+ const guard=IDENTITY+`if(d.uuid!==${JSON.stringify(document.uuid)}||d.parentProjectUuid!==${JSON.stringify(document.parentProjectUuid)}||d.tabId!==${JSON.stringify(document.tabId)})throw Error('PCB window changed');`;
  const source=await read(guard+'return await eda.sys_FileManager.getDocumentSource();','source');
  const rows=readRecords(source);
  const ids=rows.filter(r=>r.head.type==='COMPONENT').map(r=>r.head.id);
@@ -95,7 +118,7 @@ export async function readPcbBatches(document,read,batchSize=10){
  const after=await read(guard+`
 const drc=await eda.pcb_Drc.checkDetailed({includeGroups:false});
 const finalDocument=await eda.dmt_SelectControl.getCurrentDocumentInfo();
-if(finalDocument?.uuid!==d.uuid||finalDocument?.parentProjectUuid!==d.parentProjectUuid)throw Error('PCB changed during capture');
+if(finalDocument?.documentType!==3||finalDocument.uuid!==d.uuid||finalDocument.parentProjectUuid!==d.parentProjectUuid||finalDocument.tabId!==d.tabId)throw Error('PCB changed during capture');
 return {source:await eda.sys_FileManager.getDocumentSource(),drcText:JSON.stringify(drc)};`,'DRC');
  // Some gateways truncate nested arrays at 200 items. Encode in the editor
  // so loss of a single row makes the response invalid, never partially green.
@@ -116,6 +139,7 @@ return {source:await eda.sys_FileManager.getDocumentSource(),drcText:JSON.string
   });
   throw Error('PCB source changed during geometry/DRC capture: '+JSON.stringify(keys));
  }
+ trackCapture('pcb',beforeRows,()=>JSON.stringify({components,designators,markingBoxes}));
  return {document,components,designators,source,drc:after.drc,...(textIds.length?{markingBoxes}:{})};
 }
 
@@ -141,10 +165,12 @@ export function buildPcbSnapshot(result,{allowUnoutlined=false,now=new Date().to
 		routeLines:routeLines(records),viaDrills:viaDrills(records),components:result.components,designators:result.designators,drc:{findings:flattenPcbDrc(result.drc),verified:true,mode:'strict-detailed',raw:result.drc}};
 }
 
-export async function capturePcbSnapshot({ windowId = '', pcbUuid = '', timeoutMs = 120000, outFile = '',allowUnoutlined=false } = {}) {
-	const document = await ensureActivePcb({ windowId, pcbUuid, timeoutMs });
+export async function capturePcbSnapshot({ windowId = '', pcbUuid = '', timeoutMs = 120000, outFile = '',allowUnoutlined=false,projectUuid,active } = {}) {
+	const document = projectUuid ? active : await ensureActivePcb({ windowId, pcbUuid, timeoutMs });
+	assertPcbProject(document,pcbUuid,projectUuid);
+	trackDocument(document);
 	const result = await readPcbBatches(document,async (code,stage)=>{
-		try{return (await executeCode(code,{windowId,timeoutMs})).result;}
+		try{return (await timed(stage==='DRC'?'pcbDrc':'pcbRead',()=>executeCode(code,{windowId,timeoutMs}))).result;}
 		catch(error){throw Error('PCB capture '+stage+': '+error.message);}
 	});
 	let captured;

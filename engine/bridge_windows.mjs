@@ -148,26 +148,25 @@ export function assertRenderedTextCoverage(model){
 /* Canonical live geometry for every quality gate. readGeometry alone is intentionally incomplete:
  * the EasyEDA runtime omits wire-attached NET attributes. This function merges document-source
  * labels and fails closed when their coverage cannot be proved. */
-export async function readCompleteGeometry({ windowId = '', timeoutMs = 120000 } = {}) {
-	const raw = await readGeometry({ windowId, timeoutMs });
-	assertRenderedTextCoverage(raw);
-	const { result: source } = await executeCode(
-		'return await eda.sys_FileManager.getDocumentSource();',
-		{ windowId, timeoutMs },
-	);
-	const labelGeometry=await readInventory(netLabelGeometryCode(source),{windowId,timeoutMs});
-	const model = enrichNetLabels({...raw,_netLabelGeometry:labelGeometry,_requireRenderedLabels:true,_requireRenderedText:true}, source);
+export async function readCompleteGeometry({windowId='',timeoutMs=120000,expectedSource,run=executeCode}={}) {
+  const options={windowId,timeoutMs};
+  const source=expectedSource ?? (await run('return await eda.sys_FileManager.getDocumentSource();',options)).result;
+  if(typeof source!=='string'||!source.trim())throw Error('Missing geometry source');
+  const {raw,labelGeometry}=await readInventory(netLabelGeometryCode(source,true),options,run);
+  assertRenderedTextCoverage(raw);
+  const model = enrichNetLabels({...raw,_netLabelGeometry:labelGeometry,_requireRenderedLabels:true,_requireRenderedText:true}, source);
 	model._labelCoverage = assertNetLabelCoverage(model, source,{requireRendered:true});
 	return model;
 }
 
 // Enumeration omits wire NET attributes, but source IDs still identify their
 // rendered primitives. Never substitute unrelated component typography.
-export function netLabelGeometryCode(source){
+export function netLabelGeometryCode(source,includeSnapshot=false){
  const labels=parseNetLabels(source).map(f=>({id:f.sourceAttrId,wireId:f.wireId,net:f.net,x:f.x,y:f.y,align:f.align,rotation:f.rotation,style:f.style}));
  return `
 const stable=${stableSourceContent.toString()},expectedSource=${JSON.stringify(stableSourceContent(source))};
 if(stable(await eda.sys_FileManager.getDocumentSource())!==expectedSource)throw Error('NET_LABEL_SOURCE_DRIFT');
+${includeSnapshot?'const raw=await(async()=>{'+SNAPSHOT_CODE+'})();':''}
 const labels=${JSON.stringify(labels)},result=[];
 for(const label of labels){
  let bbox=null,error=null;
@@ -177,7 +176,7 @@ for(const label of labels){
  result.push({...label,bbox,error});
 }
 if(stable(await eda.sys_FileManager.getDocumentSource())!==expectedSource)throw Error('NET_LABEL_SOURCE_DRIFT');
-return result;`;
+return ${includeSnapshot?'{raw,labelGeometry:result}':'result'};`;
 }
 
 export async function activatePage({ windowId = '', tabId }) {

@@ -3,6 +3,7 @@
 [中文](README.md)
 
 New users should start with [Installation and first run](docs/getting-started.en.md).
+Use `node wf.mjs efficiency` to [review timing, repeated captures and rollbacks](docs/getting-started.en.md#efficiency).
 
 A **generic, public tool** that turns **any** EasyEDA schematic into a clean, commercial-grade 2D
 layout — like a frontend design workflow, but for circuits. It carries **zero specific-circuit

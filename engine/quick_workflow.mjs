@@ -1,3 +1,4 @@
+import {trackDocument} from './efficiency.mjs';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -57,6 +58,7 @@ export function runQuickWorkflow({repo,artifactDir,transformPath,env=process.env
 	try{
 		invoke('quick lint',wf,['lint'],baseEnv,{allowFreshRedLint:true});
 		baseline=inspectFreshQuickBaseline({artifactDir,previous,maxParts});
+		trackDocument(baseline.report.document);
 		const pinnedEnv={...baseEnv,EASYEDA_WINDOW_ID:baseline.windowId,EASYEDA_DOCUMENT_UUID:baseline.documentUuid};
 		invoke('quick compile',compile,[path.resolve(transformPath),'--artifact-dir',artifactDir],{...pinnedEnv,EASYEDA_REPAIR_STAGE:'1'});
 		invoke('quick commit',wf,['commit',path.resolve(transformPath)],{...pinnedEnv,EASYEDA_REPAIR_STAGE:'1'});

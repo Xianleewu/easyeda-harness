@@ -8,6 +8,7 @@
 //   workflow-context.json            当前 lint/check 的原子工件清单
 //   workflow-preflight-receipt.json  文档/源码/规则/证据绑定
 // 证据：EASYEDA_TOKEN_EVIDENCE 必填（--token-evidence 可覆盖）。
+import {startTracking,trackDocument,trackOutcome,trackFailure,trackRules} from './engine/efficiency.mjs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -34,14 +35,16 @@ if (!transformPath) {
   console.error('用法: node compile.mjs <transform.mjs> [--artifact-dir <dir>] [--token-evidence <evidence.json>]');
   process.exit(2);
 }
+startTracking('compile',[],artifactDir);
 const t0 = Date.now();
 let stage = '启动';
 let writeCommand='commit';
-const fail = msg => { console.error(`FAIL[${stage}] (${Date.now() - t0}ms): ${msg}`); process.exit(1); };
+const fail = msg => { trackFailure({message:msg}); console.error(`FAIL[${stage}] (${Date.now() - t0}ms): ${msg}`); process.exit(1); };
 try {
   stage = '读取基线源';
   stage = '读取并验证 lint/check 基线证据';
   const context=loadCompileContext({artifactDir,repo:path.dirname(fileURLToPath(import.meta.url))});
+  trackDocument(context.context.document);
   let {source:baselineSource,baselineReport,componentTypes,pinOwners,boundEvidencePath}=context;
   let gateBaselineReport=baselineReport;
   const effectiveEvidenceFile=evidenceFile||boundEvidencePath;
@@ -88,12 +91,14 @@ try {
   writeFileSync(path.join(artifactDir,'last-offline-candidate.txt'),compiled.source);
   writeFileSync(path.join(artifactDir,'last-offline-preflight.json'),JSON.stringify(preflight,null,2));
   for (const line of formatActionableQueue(preflight)) console.log(line);
+  trackRules(preflight);
   const gate = preflight.prewriteGate;
   if (!preflight.pass) {
+    trackOutcome('blocked');
     console.log(`✗ 写前门禁未过 (${Date.now() - t0}ms)：${gate?.problems?.join('; ')}`);
     process.exit(1);
   }
-  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交：wf lint → wf ${writeCommand} ${path.resolve(transformPath)}`);
+  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交（回执失效时先刷新 wf lint）：wf ${writeCommand} ${path.resolve(transformPath)}`);
 } catch (e) {
   fail(e.message);
 }

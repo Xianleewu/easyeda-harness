@@ -1,3 +1,4 @@
+import {timed} from './efficiency.mjs';
 import {waitForSchematic} from './editor_checks.mjs';
 import {listEdaWindows,executeCode} from './bridge_client.mjs';
 import {verifyPersistedSource,stableSourceContent,checkSourceIdentity} from './source_transaction.mjs';
@@ -113,7 +114,7 @@ export async function reloadSavedSource(options){
 export async function writeOnceThenReload({write,bind=bindReloadedSource,reload=reloadSavedSource,
  pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),...options}){
  const phase=options.onPhase||(()=>{});let replyLost=null,windowId=options.windowId;
- try{await write();}
+ try{await timed('write',write);}
  catch(error){
   if(!/disconnected|no longer connected|not found in connected/i.test(error.message))throw error;
   phase('bind-after-lost-save-reply');
@@ -122,10 +123,10 @@ export async function writeOnceThenReload({write,bind=bindReloadedSource,reload=
   windowId=binding.windowId;replyLost=error.message;
  }
  phase('saved-settle');
- if(options.document?.documentType===1&&!replyLost)await waitForSchematic(options.document.uuid,{windowId,afterSave:true});
- else await pause(3000);
+ await timed('settle',()=>options.document?.documentType===1&&!replyLost
+   ? waitForSchematic(options.document.uuid,{windowId,afterSave:true}) : pause(3000));
  phase('reload-saved-document');
- const binding=await reload({...options,windowId});
+ const binding=await timed('reload',()=>reload({...options,windowId}));
  return {...binding,replyLost};
 }
 

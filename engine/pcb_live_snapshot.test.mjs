@@ -45,3 +45,31 @@ test('bounded geometry reads require complete batches and stable source across D
  const rule='{"type":"RULE","id":"constraint"}||{"ruleContext":{"width":10}}|';
  await assert.rejects(readPcbBatches(doc,(_,stage)=>stage==='source'?rule:{source:rule.replace('10','20'),drc:[]}),/constraint.*ruleContext\.width/);
 });
+
+test('explicit PCB discovery combines ownership and active identity without opening tabs',async()=>{
+ const {probePcb}=await import('./pcb_live_snapshot.mjs');
+ const target={windowId:'a',pcbUuid:'board',projectUuid:'project'};
+ const doc={uuid:'board',documentType:3,parentProjectUuid:'project',tabId:'tab'};
+ let calls=0,reads=0,final=doc,boards=[{pcb:{uuid:'board'}}];
+ const eda={dmt_Board:{getAllBoardsInfo:async()=>boards},
+  dmt_SelectControl:{getCurrentDocumentInfo:async()=>++reads%2?doc:final}};
+ const run=async(code,options)=>{
+  calls++;
+  assert.equal(options.windowId,'a');
+  return {result:await new (Object.getPrototypeOf(async function(){}).constructor)('eda',code)(eda)};
+ };
+ assert.deepEqual(await probePcb(target,run),{windowId:'a',active:doc});
+ assert.deepEqual([calls,reads],[1,2]);
+ for(const field of ['uuid','parentProjectUuid','documentType','tabId']){
+  final={...doc,[field]:'changed'};
+  await assert.rejects(probePcb(target,run),/explicit project|tab changed/);
+ }
+ final=doc;boards=[];
+ assert.equal(await probePcb(target,run),null);
+ assert.equal(await probePcb({...target,projectUuid:''},run),null);
+});
+test('PCB batch guard catches a tab switch before fetching source',async()=>{
+ const doc={uuid:'board',documentType:3,parentProjectUuid:'project',tabId:'tab'};
+ const eda={dmt_SelectControl:{getCurrentDocumentInfo:async()=>({...doc,tabId:'other'})}};
+ await assert.rejects(readPcbBatches(doc,code=>new (Object.getPrototypeOf(async function(){}).constructor)('eda',code)(eda)),/PCB window changed/);
+});

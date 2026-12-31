@@ -12,6 +12,7 @@ import {applyPcbGroup} from './pcb_group_placement.mjs';
 import {readFileSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+import {trackRollback,trackDocument,trackRules,trackOutcome} from './efficiency.mjs';
 import {executeCode,listEdaWindows} from './bridge_client.mjs';
 import {capturePcbSnapshot} from './pcb_live_snapshot.mjs';
 import {stableSourceContent,readRecords} from './source_transaction.mjs';
@@ -78,6 +79,9 @@ export async function recoverPcbLayout({repo,outDir,candidatePath,planPath,rollb
  writeFileSync(path.join(outDir,'last-pcb-layout.json'),JSON.stringify(result,null,2));
  writeFileSync(path.join(outDir,'pcb-layout-policy.json'),JSON.stringify(compiled.policy,null,2));
  writeFileSync(path.join(outDir,'pcb-preflight-receipt.json'),JSON.stringify({invalidated:'read-only persistence recovery',at:new Date().toISOString()}));
+ trackDocument(document);
+ trackRules(result.report);
+ trackOutcome('readback');
  return result;
 }
 
@@ -146,6 +150,7 @@ export async function commitPcbLayout({repo,outDir,planPath,execute=executeCode,
  const source=readFileSync(context.artifacts.source,'utf8'),snapshotText=readFileSync(context.artifacts.snapshot,'utf8');
  if(path.resolve(planPath)!==path.resolve(context.artifacts.plan||''))throw Error('PCB plan differs from check');
  const planText=readFileSync(planPath,'utf8'),snapshot=JSON.parse(snapshotText),doc=context.document;
+ trackDocument(doc);
  const verdict=verifyPcbReceipt(receipt,{repo,source,contextText,planText,snapshotText,documentUuid:doc.uuid});
  if(!verdict.pass)throw Error('PCB preflight rejected: '+verdict.problems.join('; '));
  const compiled=compilePcbLayout({source,snapshot,plan:JSON.parse(planText)});
@@ -281,6 +286,8 @@ export async function commitPcbLayout({repo,outDir,planPath,execute=executeCode,
   writeFileSync(path.join(outDir,'last-pcb-layout.json'),JSON.stringify(result,null,2));
   writeFileSync(path.join(outDir,'pcb-layout-policy.json'),JSON.stringify(compiled.policy,null,2));
   writeFileSync(path.join(outDir,'pcb-preflight-receipt.json'),JSON.stringify({invalidated:'successful write',at:new Date().toISOString()}));
+  trackRules(result.report);
+  trackOutcome('persisted');
   return result;
  }catch(error){
   if(wrote){
@@ -292,6 +299,7 @@ export async function commitPcbLayout({repo,outDir,planPath,execute=executeCode,
     writeFileSync(path.join(outDir,'pcb-preflight-receipt.json'),JSON.stringify({invalidated:'unchanged after failed write'}));
     throw error;
    }
+   trackRollback(false);
    const rollback=await writeOnceThenReload({...transactionOptions(source),write:async()=>{
     if(compiled.solids||compiled.mounts||compiled.model||compiled.legends||compiled.signalSetup||compiled.copper||JSON.parse(planText).placementMethod==='commandGroup'){
      const rolled=await execute(identity+`const current=await eda.sys_FileManager.getDocumentSource();if((${stableSourceContent.toString()})(current)!==${JSON.stringify(stableSourceContent(current.source))})return false;if(!await eda.pcb_Document.undoLastCommandGroup())return false;return true;`,{windowId,timeoutMs:25000,writeContext:'rollback-transaction'});
@@ -304,6 +312,7 @@ export async function commitPcbLayout({repo,outDir,planPath,execute=executeCode,
    windowId=rollback.windowId;const restored=rollback.sourceContent,verification=verifyPcbReadback(source,restored);
    writeFileSync(prefix+'-rollback.txt',restored);writeFileSync(prefix+'-rollback.json',JSON.stringify(verification,null,2));
    writeFileSync(path.join(outDir,'pcb-preflight-receipt.json'),JSON.stringify({invalidated:'rollback',exact:verification.pass}));
+   trackRollback(verification.pass);
    if(!verification.pass)throw Error('PCB rollback mismatch: '+prefix+'-rollback.json; '+error.message);
   }
   throw error;

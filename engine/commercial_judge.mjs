@@ -1,3 +1,4 @@
+import {timed,trackCapture,trackRules} from './efficiency.mjs';
 import {fullNetlist} from './editor_checks.mjs';
 // 裁判 harness:取证(桥)→ 打分(纯)→ 证据化报告。零特定电路内容(报告只含匿名规则+证据路径)。
 import { scoreAll } from './commercial_rubric.mjs';
@@ -141,17 +142,18 @@ export function proposedFootprintRequests(uuids){
 
 export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 120000, proposedFootprints=[],
 	moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, functionalTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, adjacency,
-	sheetBounds, titleBlockKeepout, pageClearance, captureCanvas = true, verifiedDrc = null, readBinding = null,
+	sheetBounds, titleBlockKeepout, pageClearance, captureCanvas = true, verifiedDrc = null, readBinding = null, phase='check',
 	sourcePass = true, documentUuid = '' } = {}) {
 	/* Canonical reader merges source NET labels and fails closed if label coverage is unknown. */
-	const model = await readCompleteGeometry({ windowId, timeoutMs });
+	const model = await timed('geometry',()=>readCompleteGeometry({windowId,timeoutMs,expectedSource:readBinding?.expectedSource}));
 	// Preserve the complete read-only snapshot before any evidence constructor can
 	// fail, so an invalid region manifest still yields an actionable object queue.
 	mkdirSync(outDir, { recursive: true });
 	const geometryArtifact = `${outDir}/complete_geometry.json`;
-	writeFileSync(geometryArtifact, JSON.stringify(model, null, 2), 'utf8');
+	const geometryText=JSON.stringify(model,null,2);
+	writeFileSync(geometryArtifact, geometryText, 'utf8');
 	/* 权威网表(T-ADJACENCY)+ 标题栏真 bbox(器件/标签压标题栏)→ live judge 与 model judge 同等完整,不留瞎区 */
-	const netlist = await readNetlist({ windowId, timeoutMs });
+	const netlist = await timed('netlist',()=>readNetlist({windowId,timeoutMs}));
 	const nets = netlist?.nets || null;
 	const passiveProfileByRef=new Map((passiveElectricalProfiles||[]).map(profile=>[String(profile?.ref||''),profile]));
 	const passiveFootprintRequests=(model.components||[]).filter(passiveKind).map(component=>({
@@ -173,7 +175,7 @@ export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 12
 	const measuredCells=hasFittedParts?materialize(cellRegions):[];
 	// A workflow that already awaited native DRC may pass that exact verified
 	// evidence. This avoids rerunning the expensive native check in the same batch.
-	const drc = verifiedDrc ? normalizeVerifiedDrc(verifiedDrc) : await runDrc({ windowId, timeoutMs });
+	const drc = verifiedDrc ? normalizeVerifiedDrc(verifiedDrc) : await timed('drc',()=>runDrc({ windowId, timeoutMs }));
 	const designators=(model.components||[]).map(c=>c.designator).filter(Boolean);
 	const componentNames=(model.components||[]).map(c=>c.name).filter(Boolean);
 	drc.diagnosticRows=attributeDrcRows(parseDrcDiagnosticRows(drc.diagnosticText),{designators,componentNames});
@@ -203,5 +205,7 @@ export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 12
 	const liveReport = { ...report, shots, visualMatrix, drc, regionEvidence:{moduleRegions:measuredModules,cellRegions:measuredCells}, footprintEvidence:liveFootprintSources.map(({base64,...item})=>item), geometryArtifact, netlistArtifact,
 		captureMode:captureCanvas?'final-canvas':'deterministic-only',capturedAt: new Date().toISOString() };
 	writeFileSync(`${outDir}/judge_report.json`, JSON.stringify(liveReport, null, 2), 'utf8');
+	trackCapture(phase,geometryText,netlist?.rawText);
+	trackRules(report);
 	return liveReport;
 }

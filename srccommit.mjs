@@ -1,3 +1,4 @@
+import {startTracking,trackDocument,trackOutcome,trackRollback,trackFailure} from './engine/efficiency.mjs';
 import {withEditorWorkflow} from './engine/editor_mcp.mjs';
 import {waitForSchematic} from './engine/editor_checks.mjs';
 // Source-only transaction; invoke through wf.mjs so artifacts stay outside the repository.
@@ -27,6 +28,7 @@ async function main() {
   if (!initial?.uuid || initial.documentType !== 1 ||
       (process.env.EASYEDA_DOCUMENT_UUID && process.env.EASYEDA_DOCUMENT_UUID !== initial.uuid))
     throw new Error('当前文档与指定原理图身份不一致');
+  trackDocument(initial);
   const uuid = initial.uuid;
   const phase=name=>writeFileSync('last-source-phase.json',JSON.stringify({phase:name,document:initial,time:new Date().toISOString()},null,2));
   const tokenEvidence = loadDeliveryEvidence(process.env.EASYEDA_TOKEN_EVIDENCE);
@@ -84,7 +86,7 @@ async function main() {
     removed:compiled.removed,edited:compiled.edited,added:compiled.added},null,2));
   const beforeGateDir = path.resolve(`gate_before_${stamp}`);
   mkdirSync(beforeGateDir,{recursive:true});
-  const beforeGate = await judgeRead({outDir:beforeGateDir,captureCanvas:false,...beforeTokenEvidence});
+  const beforeGate = await judgeRead({...beforeTokenEvidence,phase:'before',outDir:beforeGateDir,captureCanvas:false});
   writeFileSync('last-gate-before.json',JSON.stringify(beforeGate,null,2));
   const candidatePreflight = await runCandidatePreflight({candidateSource:compiled.source,baselineSource:before.source,plan,baselineReport:beforeGate,
     tokenEvidence:afterTokenEvidence,componentTypes:transactionComponentTypes,pinOwners:transactionPinOwners});
@@ -104,6 +106,7 @@ async function main() {
   readBinding={document:initial,expectedSource:compiled.source};
   writeFileSync('last-reload-binding.json',JSON.stringify(reloadBinding,null,2));
   const restoreBefore = async reason => {
+    trackRollback(false);
     await guarded(`if(await eda.sys_FileManager.setDocumentSource(${JSON.stringify(before.source)})!==true) throw new Error('rollback setDocumentSource failed'); if(await eda.sch_Document.save()!==true) throw new Error('rollback save failed'); return true;`,40000);
     await waitForSchematic(uuid,{windowId,afterSave:true});
     const rollbackTab = await guarded('return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).tabId;',15000);
@@ -131,6 +134,7 @@ async function main() {
       }
     }
     writeFileSync('last-rollback-verification.json',JSON.stringify({reason,verification,cleanup},null,2));
+    trackRollback(verification.pass);
     if (!verification.pass) throw new Error(`提交失败且自动回滚复读不一致: ${reason}`);
     publishRollbackReadback({expectedSource:before.source,restoredSource:restored.source,documentUuid:uuid,
       binding:{...rollbackBinding,windowId},artifactDir:process.cwd(),receiptPath:process.env.EASYEDA_PREFLIGHT_RECEIPT});
@@ -141,6 +145,8 @@ async function main() {
     const after = await snapshot();
     writeFileSync('last_commit_after.txt', after.source);
     const persistence = verifyPersistedSource(compiled.source, after.source, uuid);
+    if (!persistence.pass) throw new Error(`保存重开后有 ${persistence.findings.length} 项与候选不符`);
+    readBinding={document:initial,expectedSource:after.source};
     const post = assertSource(after.source, {componentTypes:after.componentTypes});
     const stagePost = repair ? assertSource(auditRepairScope(before.source,after.source,plan.stage.roots,{...transactionPinOwners,...after.pinOwners}).scopedSource,{componentTypes:after.componentTypes}) : null;
     const drcEvidence = rebuild ? { invoked:false, verified:false, mode:'full-rebuild-pending-lint' }
@@ -151,14 +157,13 @@ async function main() {
     const afterGateDir = path.resolve(`gate_after_${stamp}`);
     mkdirSync(afterGateDir,{recursive:true});
     const afterGate = rebuild ? { rebuild:true, coverage:{complete:false}, tier1:null, tier2:[], shots:[], conform:false, deviationCount:null, drc:{evidence:{verified:false}} }
-      : await judgeRead({outDir:afterGateDir,captureCanvas:!repair,...afterTokenEvidence});
+      : await judgeRead({...afterTokenEvidence,phase:'after',outDir:afterGateDir,captureCanvas:!repair});
     const deliveryGate = rebuild ? { pass:true, accepted:false, problems:[], rebuild:true }
       : evaluateDeliveryGate(afterGate,{before:beforeGate,repair});
     const verification = rebuild ? { pass:persistence.pass&&post.findings.length===0, sourcePass:post.findings.length===0, deliveryVerified:false, rebuild:true, currentPageDrc:{verified:false,pass:false,counts:null,source:'pending-fresh-lint'}, projectDrc:null }
       : summarizeCommitVerification({persistence,sourceAudit:audit,afterReport:afterGate,deliveryGate,repair,stagePost});
     writeFileSync('last-commit-verification.json',JSON.stringify({document:initial,persistence,source:post,stagePre,stagePost,rawDrc,drcEvidence,
       ...audit,...verification,drc:verification.currentPageDrc,beforeGate,afterGate,deliveryGate},null,2));
-    if (!persistence.pass) throw new Error(`保存重开后有 ${persistence.findings.length} 项与候选不符`);
     if(plan.add?.some(r=>r.head.type==='ATTR'&&r.atom.key==='Pin Number'))
       verifyPinCaptionReadback(plan,JSON.parse(readFileSync(afterGate.geometryArtifact,'utf8')));
     if (repair && stagePost.findings.length) throw new Error('修复模块源级检查未通过');
@@ -175,6 +180,7 @@ async function main() {
     }
     if (!rebuild && plan.tokenEvidenceAfter)
       persistSuccessfulTokenEvidence(process.env.EASYEDA_TOKEN_EVIDENCE,afterTokenEvidence,{gate:deliveryGate});
+    trackOutcome('persisted');
     if (rebuild) console.log('整页重建初始化已持久化并复读确认；尚未进行商业化验收，请先重新运行 wf lint。');
     else if (deliveryGate.accepted) console.log('持久化、源级断言、完整 token、原生 DRC 与新画布证据全部通过。');
     else console.log(`修复棘轮通过: 偏离 ${deliveryGate.beforeDeviationCount} → ${deliveryGate.afterDeviationCount}；当前页仍未验收。`);
@@ -182,4 +188,5 @@ async function main() {
     await restoreBefore(error.message);
   }
 }
-await withEditorWorkflow(main).catch(e => { console.error('FAIL:',e.message); process.exitCode=1; });
+startTracking('srccommit',[],process.cwd());
+await withEditorWorkflow(main).catch(e => { trackFailure(e); console.error('FAIL:',e.message); process.exitCode=1; });

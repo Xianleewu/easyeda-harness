@@ -179,3 +179,22 @@ Snapshot layout generation remains available through `npm run live:save`, `node 
 - If a save reply is lost, verify persistence with `node wf.mjs readback /private/candidate.txt`
   before any further edits. Never replay an uncertain write. See [PCB rules](pcb-design-rules.md)
   for PCB plans, readback and acceptance.
+
+<a id="efficiency"></a>
+## Learn from each board
+
+The workflow records core commands locally. Read the seven-day hints in `node wf.mjs runbook` at startup. When history is available, `audit` and `review` print one project hint to stderr. Review once at a stall or handoff. These commands run offline.
+
+```bash
+node wf.mjs efficiency
+node wf.mjs efficiency --days 7 --json
+node wf.mjs efficiency --history /private/project
+```
+
+- The default window is 30 days. `--days` accepts 1 through 365. Compare each short project hash with the preceding equal window. JSON lists all identified projects. Unbound commands contribute only to the overview.
+- Top-level command time excludes double counting child processes. Stages can overlap. Gaps between commands in one project can include reasoning, other tools and user pauses. Gaps over 30 minutes count as breaks. Compare equivalent tasks and gates.
+- Cost per write divides cumulative project command time by successful writes verified by readback. Recovery reads, rollbacks and pending reviews are separate. Final acceptance is still required. Each failing rule counts once per process. Prioritize recurring rules across projects.
+- Adjacent captures compare geometry and netlist fingerprints on one document, or canonical source and geometry on PCB. Repeated identical captures between writes suggest batching work on the same cell. Keep live preflight, save, readback, DRC and acceptance intact. `--history` reads legacy `judge_report.json` files and adjacent geometry and netlists. It groups by evidence parent directory and reports separately without guessing elapsed time.
+- Reproduce one recurring bottleneck on generic inputs, improve the primitive or diagnostic, add a regression test and compare calls and timing with unchanged gates. Publish only generic findings.
+
+The default directory is `~/.local/share/easyeda-harness/efficiency/` with one JSONL file per UTC day. Set `EASYEDA_EFFICIENCY_DIR` to a private directory outside the repository or `EASYEDA_EFFICIENCY=0` to disable recording and automatic hints. The log contains timestamps, process relationships, command categories, stage counts, outcomes, rule IDs and hashes of project, document, workspace and evidence. Raw UUIDs, paths, arguments, error text and design content are excluded. No uploads occur. Hashes are linkable across runs, so keep the files private. The reporting window does not delete files. Remove old daily files manually as needed. Abrupt exits may leave gaps.

@@ -1,3 +1,4 @@
+import {trackOutcome,trackRollback} from './efficiency.mjs';
 import {waitForSchematic} from './editor_checks.mjs';
 import {inheritedFootprint,projectLibrary} from './seed_library.mjs';
 import fs from 'node:fs';
@@ -181,9 +182,11 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
   let mutated=false;
   const rollback=async error=>{
     if(mutated){
+      trackRollback(false);
       await invoke(guard+'const source='+JSON.stringify(before)+';if(!await eda.sys_FileManager.setDocumentSource(source))throw Error("Seed rollback source rejected");if(!await eda.sch_Document.save())throw Error("Seed rollback save failed");return true;');
       const restored=await source(),verification=verifyPersistedSource(before,restored,documentUuid);
       fs.writeFileSync(prefix+'-rollback.txt',restored);
+      trackRollback(verification.pass);
       if(!verification.pass)throw Error(error.message+'; seed rollback mismatch: '+JSON.stringify(verification.findings));
       fs.writeFileSync(receipt,JSON.stringify({status:'rolled-back',manifestFile,prefix,created,error:error.message},null,2));
     }
@@ -227,6 +230,7 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
     if(!unchanged.pass)throw Error('Existing source changed during device seeding');
     if(!bindings.pass)throw Error('Persisted catalog binding mismatch: '+JSON.stringify(bindings.findings));
     fs.writeFileSync(receipt,JSON.stringify({status:'created-and-saved',manifestFile,prefix,created,bindings},null,2));
+    trackOutcome('persisted');
     return report;
   }catch(error){return rollback(error);}
 }

@@ -1,5 +1,6 @@
 // One negotiated stdio connection per editor backend. No network port probing,
 // implicit active-window fallback, credentials in arguments or write retries.
+import {timed} from './efficiency.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
@@ -88,8 +89,8 @@ async function open(backend,env,onClose) {
     const prefix=tools.find(t=>/^(lc|easy)eda-pro\.help$/.test(t.name))?.name.split('.')[0];
     if (gateway ? !names.has('eda_context') || !names.has('eda_project') : !prefix || !names.has(prefix+'.call'))
       throw Error('Missing EasyEDA MCP tools');
-    const send=(name,params,timeout)=>client.callTool({name,arguments:params,
-      _meta:{idempotencyKey:randomUUID()}},undefined,{timeout});
+    const send=(name,params,timeout)=>timed(gateway?'gatewayCall':'desktopCall',()=>client.callTool({name,arguments:params,
+      _meta:{idempotencyKey:randomUUID()}},undefined,{timeout}));
     const call=(name,args,timeout=15000)=>{
       if(!names.has(name)) throw Error('Unavailable MCP tool: '+name);
       return checkedTool(send,name,args,timeout);
@@ -140,7 +141,7 @@ async function acquire(scope,backend,env) {
   if(!entry) {
     entry={users:0,backend:selected};
     scope.pool.set(key,entry);
-    entry.pending=open(selected,env,()=>retire(scope,entry));
+    entry.pending=timed(selected+'Handshake',()=>open(selected,env,()=>retire(scope,entry)));
   }
   clearTimeout(entry.timer);
   entry.users++;
