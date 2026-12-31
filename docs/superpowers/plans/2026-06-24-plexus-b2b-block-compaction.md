@@ -301,7 +301,7 @@ Expected: 硬门全过(面积严格下降、geom/label 不升、零叠压、逻�
 
 - [ ] **Step 2: 投递 + 自动重载**
 
-确认桥在线(`curl -s -m 3 http://127.0.0.1:49620/eda-windows`)且用户已开目标原理图。
+使用 `node wf.mjs status` 核对 MCP 会话、目标工程与原理图 UUID。
 
 Run: `node bin/plexus.mjs deliver live.json`
 Expected: 输出含 `已 save + 重载文档(强制重绘 → 改动在 EDA 上可见)`;权威网表对账轮次收敛到"真断裂网 0"。

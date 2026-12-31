@@ -3,7 +3,7 @@
 桌面原生 MCP 和 Run API Gateway MCP 都能完成几何取证、DRC、受保护写入和回读。
 默认优先使用桌面端。设置 `EASYEDA_TRANSPORT=desktop` 或 `EASYEDA_TRANSPORT=gateway`
 可固定整个流程的通道。指定通道失败会停止操作。
-[API Skill v2](https://github.com/easyeda/easyeda-api-skill) 是可选的扩展开发文档。
+直接使用桌面 MCP 或扩展 MCP，无需单独安装 API 技能。
 
 ## 1. 安装本仓库
 
@@ -20,6 +20,15 @@ npm run doctor:offline
 不要用一个会改写锁文件的 `npm install` 掩盖依赖漂移。
 
 ## 2. 选择 MCP 入口
+
+### 从旧版迁移
+
+按[官方升级说明](https://github.com/easyeda/eext-run-api-gateway/blob/main/README.md#从旧版升级原来用过-easyeda-api-技能)
+检查各 Agent 的 `easyeda-api`、`easyeda-api-skill` 目录、符号链接和旧桥接启动项。
+已有授权时移除旧入口，保留本地未提交修改。缺少授权时先征得用户同意。
+保留桌面客户端、`easyeda-gateway` 技能及配套服务，重载 Agent 后按下文验证连接。
+本仓库不安装独立 API 技能，查询命令和接口时直接使用桌面 MCP 帮助或 Gateway 的 `eda_api`。
+
 
 先运行 `npm run setup:mcp`。它只检查启动文件路径，缺少工具时给出官方安装地址和环境变量。
 路径可用时输出本机 stdio 配置。它不会安装软件、启动服务、修改 Agent 设置或验证工程身份。
@@ -98,9 +107,6 @@ claude mcp add --transport stdio --scope local easyeda-gateway -- node "$HOME/.e
 3. 重载 Agent。桌面端确认出现 `lceda-pro.help` / `lceda-pro.call`（国际版前缀为 `easyeda-pro`），
    用 `help` 查看 `session.list`。Gateway 端确认有 `eda_context`、`eda_project`、`eda_check`，调用 `eda_context`。
    再用 `node wf.mjs status` 核实目标。所有设计写入仍走仓库事务。
-4. 查 API 签名或开发扩展时，从[官方最新发布包](https://github.com/easyeda/easyeda-api-skill/releases/latest/download/easyeda-api-skill.zip)
-   解压 `easyeda-api/` 到对应技能目录，确认有 `easyeda-api/SKILL.md` 后重载 Agent。
-   API Skill v2 不含 Bridge，无需在技能目录运行 npm。升级时移除旧版桥接启动配置前，先核对归属和授权。
 
 ### 官方检查与项目验收
 

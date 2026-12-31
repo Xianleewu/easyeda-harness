@@ -39,7 +39,7 @@ npm run wf -- quick /private/transform.mjs     # lint → compile → 一次提�
 ```
 
 只查连接和工程身份时，`status` 无需图纸证据。完整原理图检查用 `wf lint`，PCB 用
-`wf check --pcb UUID`。官方 API Skill v2 提供开发文档，实时服务由桌面客户端或扩展提供。
+`wf check --pcb UUID`。API 查询使用桌面 MCP 帮助或 Gateway 的 `eda_api`。
 
 ## 设计语言
 

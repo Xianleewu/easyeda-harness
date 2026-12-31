@@ -2,8 +2,7 @@
 
 Desktop MCP and Run API Gateway MCP both support live preflight, geometry capture,
 DRC, transactions and readback. Select one using `EASYEDA_TRANSPORT=desktop` or
-`EASYEDA_TRANSPORT=gateway`. Explicit targets fail closed. [API Skill v2](https://github.com/easyeda/easyeda-api-skill)
-is optional development documentation.
+`EASYEDA_TRANSPORT=gateway`. Explicit targets fail closed. No separate API skill is required.
 
 ```bash
 git clone https://github.com/Xianleewu/easyeda-harness.git
@@ -17,6 +16,15 @@ Use Git and Node.js 20+. Offline work needs only the steps above. For live work 
 a local stdio configuration. It does not start a server, install software, edit settings
 or verify a connection. Choose one service below and rerun in the same terminal.
 Examples use Bash. In PowerShell set variables with e.g. `$env:EASYEDA_TRANSPORT = "desktop"`.
+
+## Migrating an existing installation
+
+Follow the [official upgrade guide](https://github.com/easyeda/eext-run-api-gateway/blob/main/README.en.md).
+Check each agent for `easyeda-api` and `easyeda-api-skill` directories, symlinks and legacy
+bridge startup entries. Remove them when authorized, preserving any uncommitted changes.
+Ask first if permission is missing. Keep the desktop client, `easyeda-gateway` skill and
+Gateway service. Reload the agent and verify the selected connection below.
+Use desktop MCP help or the Gateway `eda_api` tool for lookup. Skip the separate API skill.
 
 ## A. Desktop MCP (preferred)
 
@@ -102,11 +110,6 @@ claude mcp add --transport stdio --scope local easyeda-gateway -- node "$HOME/.e
    prefix `easyeda-pro`) and look up `session.list` with `help`. For Gateway verify `eda_context`,
    `eda_project` and `eda_check`, then call `eda_context`. Confirm identity with
    `node wf.mjs status`. Keep all design writes inside harness transactions.
-4. For API reference or extension development, extract `easyeda-api/` from the
-   [latest official release](https://github.com/easyeda/easyeda-api-skill/releases/latest/download/easyeda-api-skill.zip)
-   into your skills directory, verify `easyeda-api/SKILL.md` and reload the agent.
-   API Skill v2 ships without a bridge or npm setup. Check ownership and authorization
-   before removing an older registration.
 
 ## Diagnostics and acceptance
 

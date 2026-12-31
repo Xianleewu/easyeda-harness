@@ -7,7 +7,9 @@
    `npm run setup:mcp`.
 2. Follow the printed installation hints. Prefer EasyEDA Pro 4.1.70+ with built-in MCP
    (`EASYEDA_CLI` selects the executable). For Run API Gateway use its exported service
-   package (`EASYEDA_GATEWAY_DIR`). API Skill v2 supplies optional API docs only.
+   package (`EASYEDA_GATEWAY_DIR`). Do not install or start the separate `easyeda-api` skill.
+   When migrating, check for old skill directories, aliases and bridge startup entries.
+   Remove them when authorized. Preserve the desktop client and `easyeda-gateway`.
 3. The harness starts stdio itself. If the user wants native agent tools, follow the guide
    to install the Gateway skill when applicable, register one server and verify it after
    reload. Keep private configuration outside Git. Do not overwrite existing registrations.
@@ -179,7 +181,7 @@ primitive or diagnostic that caused the stall.
 The [desktop client](https://prodocs.lceda.cn/cn/api/guide/cli.html) exposes MCP over
 `lceda-pro --mcp stdio`. The [Run API Gateway extension](https://jlc-ext.com/item/oshwhub/run-api-gateway)
 exports a separate service package with `bridge.mjs --mcp-stdio` and the `eda_*` tools.
-The [API skill](https://github.com/easyeda/easyeda-api-skill) v2 is optional reference material.
+Look up commands through desktop MCP help or the Gateway `eda_api` tool.
 Use `EASYEDA_TRANSPORT=desktop` or `gateway` to pin the MCP backend for every live command.
 Both support geometry, lint, guarded edits and readback. Use `npm run doctor` for the selected backend.
 `wf check --drc`, `--netlist` and `--unrouted` are diagnostics only. Never use a diagnostic

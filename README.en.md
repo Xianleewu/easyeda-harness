@@ -36,7 +36,7 @@ Desktop MCP is preferred. Set `EASYEDA_TRANSPORT=gateway` to use the extension M
 Use `wf status --verify` to compare project and document IDs when both are available.
 Discovery requires no design evidence. For schematic preflight run `wf lint` with private
 evidence, then compile offline before `wf commit` and `wf audit`. Use `wf check --pcb UUID`
-for PCB preflight. API Skill v2 provides optional development documentation.
+for PCB preflight. Use desktop MCP help or Gateway’s `eda_api` for API lookup.
 
 ## Design language
 

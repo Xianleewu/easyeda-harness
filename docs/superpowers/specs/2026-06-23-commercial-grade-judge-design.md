@@ -4,7 +4,7 @@
 - 状态: 待用户评审
 - 适用原则: 本工程是通用、公共工具,**零特定电路内容**(见 `CLAUDE.md` / `AGENTS.md`)。
 - 关联: `docs/schematic_design_rulebook.md`、`docs/schematic-design-rules.md`(DR1–DR18)、
-  `engine/bridge_*.mjs`(EDA 桥)、easyeda-api-skill(`~/easyeda-api-skill`,真实 EDA 的"手")。
+  `engine/bridge_*.mjs`(EDA 桥)、桌面 MCP 或 Run API Gateway MCP。
 
 ## 1. 背景与动机
 
@@ -85,7 +85,7 @@
 - 输出:审计清单(保留/泛化/删除)+ 修订后的通用规则文档。
 
 ### 6.2 商业范例挖掘(C2)
-- **前置**:bridge 已启动(`cd ~/easyeda-api-skill && npm run server`,49620),用户已在 EasyEDA Pro
+- **前置**:已用 `npm run doctor` 和 `node wf.mjs status` 核对 MCP 连接与目标,用户已在 EasyEDA Pro
   打开目标商业原理图。
 - **定位参考图**:`dmt_Schematic.getAllSchematicsInfo` / `getAllSchematicPagesInfo` 枚举 →
   `dmt_EditorControl.activateDocument(tabId)` 激活目标 → 必要时 `getSplitScreenTree`/
@@ -191,7 +191,7 @@
 - **新建**:`engine/rubric_mine.mjs`(C2)、`engine/commercial_rubric.mjs`(C3)、
   `engine/commercial_judge.mjs`(C4)+ 对应 `*.test.mjs`。
 - **新建·可复用桥工具**:把"**两窗口对比 / 参考图挖掘**"沉淀成可复用模块(`engine/bridge_windows.mjs`:
-  枚举窗口 `/eda-windows`、按 `windowId` 定向、激活页、整图/紧窗局部截图、读几何),供 C2/C4 及日后
+  通过 MCP 枚举窗口、按 `windowId` 定向、激活页、整图/紧窗局部截图、读几何),供 C2/C4 及日后
   "用户板 vs 商业参考图"对比反复调用——不再每次手摸 curl/--window-id。操作配方见记忆 `eda-api-capability-map`。
 
 ## 13. 风险与权衡

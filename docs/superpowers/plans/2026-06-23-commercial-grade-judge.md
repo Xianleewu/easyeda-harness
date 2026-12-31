@@ -6,7 +6,7 @@
 
 **Architecture:** 三层:`commercial_rubric.mjs`(CR-01~10 纯函数指标+阈值,零 I/O,可单测)/ `bridge_windows.mjs`(可复用多窗口桥工具:枚举/定向/激活/截图/读几何,薄 I/O)/ `commercial_judge.mjs`(编排:取证→打分→出证据化报告,纯打分路径可单测、取证路径走桥)。CLI 经 `bin/plexus.mjs judge` 暴露。
 
-**Tech Stack:** Node ESM(`node --test`)、现有 `engine/bridge_client.mjs`、easyeda-api-skill 桥、ImageMagick `convert`(缩图)。无新增 npm 依赖。
+**Tech Stack:** Node ESM(`node --test`)、现有 `engine/bridge_client.mjs`、官方 MCP、ImageMagick `convert`(缩图)。无新增 npm 依赖。
 
 ## Global Constraints
 
