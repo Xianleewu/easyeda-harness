@@ -118,3 +118,13 @@ test('native DRC diagnostics retain concrete pins and separate current-page rows
   assert.equal(attributed[2].scope, 'other-page');
   assert.equal(currentPageDrcMagnitude(attributed), 3);
 });
+
+test('native verbose diagnostic is one finding even when several primitives are affected',()=>{
+ const completion='完成设计规则检查。 致命错误：1，错误：0，警告：0，信息：0';
+ const row={type:'fatalError',rule:'',primitives:[{primitiveId:'first'},{primitiveId:'second'}]};
+ const result=evaluateDrcEvidence([row],{completion,invoked:true});
+ assert.equal(result.verified,true); assert.equal(result.pass,false); assert.equal(result.fatal,1);
+ for(const invalid of [null,[{type:'fatalError'}],[{...row,count:-1}],[{...row,type:'error'}],[{...row,type:'unknown'}]])
+   assert.equal(evaluateDrcEvidence(invalid,{completion,invoked:true}).verified,false);
+ assert.equal(evaluateDrcEvidence([row],{completion:completion.replace('1','0'),invoked:true}).verified,false);
+});

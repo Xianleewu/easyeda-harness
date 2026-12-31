@@ -1,3 +1,4 @@
+import {componentBinding} from './source_binding_identity.mjs';
 import { isDeepStrictEqual } from 'node:util';
 
 // getDocumentSource regenerates these three DOCHEAD fields on every read.
@@ -17,6 +18,8 @@ export function stableSourceContent(source) {
 
 function persistedRecord(r) {
   const atom={...r.atom};
+  // New text loses the explicit default on reload, just like ATTR.
+  if(r.head.type==='TEXT'&&atom.strikeout===false)delete atom.strikeout;
   if(r.head.type==='DOCHEAD'){delete atom.client;delete atom.updateTime;delete atom.version;}
   if(r.head.type==='ATTR'){
     // The importer populates these empty library/cache fields and renumbers
@@ -99,6 +102,8 @@ export function compileSourcePlan(source, plan, { pinOwners = {}, strictPrimitiv
   const output = records.filter(r => !removed.has(r.head.id)).map(r => ({
     head: r.head, atom: edit.has(r.head.id) ? edit.get(r.head.id) : r.atom,
   }));
+  for(const r of output)if(edit.has(r.head.id)&&r.head.type==='ATTR'&&r.atom.key==='NET'&&String(r.atom.value||'').trim()&&r.atom.valueVisible!==true)
+    throw new Error('Hidden NET attributes are not persistable: use an unnamed local wire or a visible endpoint label');
   const occupied = new Set(byId.keys());
   const attributeKeys = new Set(output.filter(r => r.head.type === 'ATTR')
     .map(r => JSON.stringify([r.atom.parentId, r.atom.key])));
@@ -109,6 +114,8 @@ export function compileSourcePlan(source, plan, { pinOwners = {}, strictPrimitiv
       throw new Error(`Added primitive ID is not a 16-digit hexadecimal EasyEDA ID: ${r.head.id}`);
     occupied.add(r.head.id);
     if (r.head.type === 'ATTR') {
+      if(r.atom.key==='NET'&&String(r.atom.value||'').trim()&&r.atom.valueVisible!==true)
+        throw new Error('Hidden NET attributes are not persistable: use an unnamed local wire or a visible endpoint label');
       const key = JSON.stringify([r.atom.parentId, r.atom.key]);
       if (attributeKeys.has(key)) throw new Error('Duplicate attribute: edit the existing parent/key override');
       attributeKeys.add(key);
@@ -128,16 +135,44 @@ export function compileSourcePlan(source, plan, { pinOwners = {}, strictPrimitiv
   return { source: candidate, removed: [...removed], edited: [...edit.keys()], added: add.map(r => r.head.id) };
 }
 
+export function planSourceReplacement(records, candidateSource) {
+  if (!Array.isArray(records) || !records.length) throw new Error('Source replacement needs baseline records');
+  const candidate=readRecords(candidateSource);
+  const beforeById=new Map(records.filter(r=>r.head?.id).map(r=>[r.head.id,r]));
+  const afterById=new Map(candidate.filter(r=>r.head?.id).map(r=>[r.head.id,r]));
+  const drop=new Set(),edit=new Map(),add=[];
+  for(const [id,record] of beforeById){
+    const next=afterById.get(id);
+    if(!next)drop.add(id);
+    else if(!isDeepStrictEqual(record.atom,next.atom))edit.set(id,next.atom);
+  }
+  for(const record of candidate)if(record.head?.id&&!beforeById.has(record.head.id))
+    add.push({head:record.head,atom:record.atom});
+  return {drop,edit,add};
+}
+
 // Verify values and hidden bindings, not merely that requested deletions stuck.
 // Only document revision fields and record ticket/order are allowed to change.
 export function verifyPersistedSource(expectedSource, actualSource, uuid) {
   checkSourceIdentity(expectedSource, uuid);
   checkSourceIdentity(actualSource, uuid);
-  const normalize = records => new Map(records.flatMap(r => {
+  const normalize = records => {
+    const parents=new Map(records.filter(r=>r.head.type==="COMPONENT").map(r=>[r.head.id,r.atom]));
+    const resistors=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Designator'&&/^R[0-9]+$/.test(r.atom.value)).map(r=>r.atom.parentId));
+    const ohmic=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Value'&&/^[0-9]+(?:[.][0-9]+)?[mkM]?Ω$/.test(r.atom.value)).map(r=>r.atom.parentId));
+    return new Map(records.flatMap(r => {
     const key = r.head.id || r.head.type;
     const record=persistedRecord(r);
+    // Online reload may store a hidden UUID only on its component. The
+    // full parent record is still compared, including both cached names.
+    if(record?.type==="ATTR"&&record.atom.value==="")record.atom.value=componentBinding(parents.get(r.atom.parentId),r.atom);
+    // The desktop emits false before reload and omits it on symbol import.
+    // Only an ohmic resistor can lose this unrelated, inactive switch default.
+    if(record?.type==='COMPONENT'&&resistors.has(key)&&ohmic.has(key)&&record.atom.attrs?.isSwitchClose===false){
+      record.atom.attrs={...record.atom.attrs};delete record.atom.attrs.isSwitchClose;
+    }
     return record?[[key,record]]:[];
-  }));
+  }));};
   const expected = normalize(readRecords(expectedSource)), actual = normalize(readRecords(actualSource));
   const findings = [];
   for (const [id, record] of expected) {

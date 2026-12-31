@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { judgeBoard, judgeBoardTokens, runLiveJudge, judgeSnapshot, normalizeVerifiedDrc, applyLiveFootprintEvidence, footprintLibraryCandidates, buildLiveFootprintReadCode } from './commercial_judge.mjs';
+import { judgeBoard, judgeBoardTokens, runLiveJudge, judgeSnapshot, normalizeVerifiedDrc, applyLiveFootprintEvidence, footprintLibraryCandidates, buildLiveFootprintReadCode, hasStableFittedParts } from './commercial_judge.mjs';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +39,11 @@ test('judgeBoardTokens 三层 + shots 透传,DRC脏→不符合', () => {
 	assert.equal(rep.tier1.conform, false);
 	assert.deepEqual(rep.shots, ['/tmp/x.png']);
 	assert.equal(rep.score, undefined);
+});
+
+test('catalog seed placeholders do not trigger measured region evidence before source layout',()=>{
+	assert.equal(hasStableFittedParts({components:[{designator:null},{designator:'U?'},{designator:'R?'}]}),false);
+	assert.equal(hasStableFittedParts({components:[{designator:'U1'}]}),true);
 });
 
 test('已在同批次取得的完整原生 DRC 证据可复用，未知证据失败关闭', () => {

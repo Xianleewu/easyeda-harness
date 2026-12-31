@@ -1,4 +1,5 @@
 node_modules/
+.codex-build-tmp/
 
 # Captured boards and generated layout outputs (any board)
 live.json

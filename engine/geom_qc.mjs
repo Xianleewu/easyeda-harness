@@ -1,11 +1,13 @@
 // 几何/视觉自检：器件重叠、标签重叠、线压器件、出格、导线交叉
 import { readFileSync } from 'node:fs';
+import {visiblePinTexts} from './pin_geometry.mjs';
 
 export function geomQC(model, opt = {}) {
 	const grid = opt.grid || 10;
 	const comps = model.components.filter(c => c.bbox);
 	const flags = (model.netflags || []);
 	const rects = [];
+ for(const t of visiblePinTexts(model))if(t.bbox)rects.push({id:t.id,parentId:t.componentId,kind:'pin-text',tag:`pin:${t.component}.${t.pin}.${t.key}`,...t.bbox});
 	for (const t of model.texts || []) if (t.bbox) rects.push({ id:t.id||null, kind:'text', tag: `text:${t.id || t.text}`, ...t.bbox });
 	for (const c of comps) rects.push({ id:c.id||null, kind:'component', tag: c.designator, ...c.bbox });
 	for (const f of flags) if (f.bbox) rects.push({ id:f.id||null, kind:'netflag', net:f.net||'', tag: `[${f.net}]`, minX: f.bbox.minX, minY: f.bbox.minY, maxX: f.bbox.maxX, maxY: f.bbox.maxY });
@@ -30,8 +32,14 @@ export function geomQC(model, opt = {}) {
 
 	// 1) 矩形互相重叠（器件/标签 bbox）
 	const overlaps = [], overlapDetails=[];
+	const overlapBox = r => ['attribute','text','pin-text'].includes(r.kind);
 	for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++)
-		if (ov(inset(rects[i], 1), inset(rects[j], 1))) {
+		// Rendered text boxes are already measured ink/annotation evidence. An
+		// inset on both boxes silently permits up to two units of text overlap,
+		// contradicting DR4/DR5's zero-overlap contract. Keep the existing symbol
+		// stroke tolerance only for pairs containing no visible text.
+		if (!([rects[i],rects[j]].some((r,k,a)=>r.kind==='pin-text'&&a[1-k].kind==='component'&&r.parentId===a[1-k].id))&&
+    (overlapBox(rects[i]) || overlapBox(rects[j]) ? ov(rects[i], rects[j]) : ov(inset(rects[i], 1), inset(rects[j], 1)))) {
 			overlaps.push(`${rects[i].tag} x ${rects[j].tag}`);
 			const item=r=>({id:r.id,parentId:r.parentId,kind:r.kind,tag:r.tag,net:r.net,bbox:{minX:r.minX,minY:r.minY,maxX:r.maxX,maxY:r.maxY}});
 			overlapDetails.push({a:item(rects[i]),b:item(rects[j])});
@@ -120,14 +128,11 @@ export function geomQC(model, opt = {}) {
 	};
 	const wireThruPin = [];
 	for (const s of segs) for (const p of pins) if (ptOnSegInterior(p.x, p.y, s)) wireThruPin.push(`net=${s.net || ''} thru pin ${p.ref}`);
-	// DR33: a wire must leave an external symbol terminal along the pin's
-	// outward axis. Native electrical DRC cannot distinguish a normal escape
-	// from a segment that first doubles back into the symbol body.
+	// DR33: a wire must leave any external symbol terminal along the pin's
+	// outward axis. This applies to two-terminal parts as well: a perpendicular
+	// rail or inward segment at a diode/passive pin is a visible foldback, not a
+	// valid escape. Native electrical DRC cannot distinguish the two cases.
 	for (const c of comps) {
-		// A perpendicular rail may legitimately meet a two-terminal passive at
-		// its pin endpoint. Apply directional pin escapes to multi-pin symbols,
-		// where the body side and external fanout are unambiguous.
-		if ((c.pins || []).length <= 2) continue;
 		for (const p of (c.pins || [])) {
 		const b = c.bbox, eps = 1;
 		let outward = null;
@@ -210,15 +215,23 @@ export function geomQC(model, opt = {}) {
 
 	// 4) 导线交叉（不同 net 的正交线相交于非端点）
 	let crossings = 0; const crossEx = [];
+	let sameNetCrossings = 0; const sameCrossEx = [];
 	const H = segs.filter(s => s.a[1] === s.b[1]); const V = segs.filter(s => s.a[0] === s.b[0]);
 	for (const h of H) for (const v of V) {
 		const hx0 = Math.min(h.a[0], h.b[0]), hx1 = Math.max(h.a[0], h.b[0]), hy = h.a[1];
 		const vy0 = Math.min(v.a[1], v.b[1]), vy1 = Math.max(v.a[1], v.b[1]), vx = v.a[0];
-		if (vx > hx0 && vx < hx1 && hy > vy0 && hy < vy1 && h.electrical !== v.electrical) { crossings++; if (crossEx.length < 8) crossEx.push(`${h.net||h.electrical}x${v.net||v.electrical}@(${vx},${hy})`); }
+		if (vx > hx0 && vx < hx1 && hy > vy0 && hy < vy1) {
+			if (h.electrical !== v.electrical) {
+				crossings++; if (crossEx.length < 8) crossEx.push(`${h.net||h.electrical}x${v.net||v.electrical}@(${vx},${hy})`);
+			} else {
+				sameNetCrossings++; if (sameCrossEx.length < 8) sameCrossEx.push(`${h.net||h.electrical}@(${vx},${hy}) wires=${h.group}|${v.group}`);
+			}
+		}
 	}
 
 	// 5) 共线异网重叠（两段同 y/同 x、范围内部重叠、异网 = 电气短路；上面的正交点相交检测漏掉这类）
 	let collinear = 0; const collEx = [];
+	let sameNetCollinear = 0; const sameCollEx = [];
 	const Hs = segs.filter(s => s.a[1] === s.b[1]);
 	const Vs = segs.filter(s => s.a[0] === s.b[0]);
 	const rng = (s, ax) => [Math.min(s.a[ax], s.b[ax]), Math.max(s.a[ax], s.b[ax])];
@@ -226,10 +239,13 @@ export function geomQC(model, opt = {}) {
 		for (let i = 0; i < arr.length; i++) for (let j = i + 1; j < arr.length; j++) {
 			const s = arr[i], t = arr[j];
 			if (s.a[lineAx] !== t.a[lineAx]) continue;            // 不同线坐标
-			if (s.electrical === t.electrical) continue;           // 同一命名网或同一未命名 wire group
 			const [s0, s1] = rng(s, rngAx), [t0, t1] = rng(t, rngAx);
 			if (Math.max(s0, t0) < Math.min(s1, t1)) {            // 内部重叠（严格,端点相贴不算）
-				collinear++; if (collEx.length < 8) collEx.push(`${s.net||s.electrical}|${t.net||t.electrical}@${lineAx === 1 ? 'y' : 'x'}=${s.a[lineAx]}`);
+				if (s.electrical === t.electrical) {
+					sameNetCollinear++; if (sameCollEx.length < 8) sameCollEx.push(`${s.net||s.electrical}@${lineAx === 1 ? 'y' : 'x'}=${s.a[lineAx]} wires=${s.group}|${t.group}`);
+				} else {
+					collinear++; if (collEx.length < 8) collEx.push(`${s.net||s.electrical}|${t.net||t.electrical}@${lineAx === 1 ? 'y' : 'x'}=${s.a[lineAx]}`);
+				}
 			}
 		}
 	};
@@ -288,7 +304,7 @@ export function geomQC(model, opt = {}) {
 
 	for (const t of model.texts || []) if (t.bbox && segs.some(s => segInRect(s, t.bbox)))
 		textOnWire.push(`text:${t.id || t.text} x wire`);
-	return { overlaps, overlapDetails, wireThruComp, wireThruPin, offgrid, offEx, crossings, crossEx, collinear, collEx, endpointShort, endEx, endpointOnWire, eowEx, textOnWire };
+	return { overlaps, overlapDetails, wireThruComp, wireThruPin, offgrid, offEx, crossings, crossEx, sameNetCrossings, sameCrossEx, collinear, collEx, sameNetCollinear, sameCollEx, endpointShort, endEx, endpointOnWire, eowEx, textOnWire };
 }
 
 if (process.argv[1] && process.argv[1].endsWith('geom_qc.mjs') && process.argv[2]) {
@@ -299,4 +315,6 @@ if (process.argv[1] && process.argv[1].endsWith('geom_qc.mjs') && process.argv[2
 	console.log('线压器件:', r.wireThruComp.length); r.wireThruComp.slice(0, 12).forEach(s => console.log('  ', s));
 	console.log('出格脚:', r.offgrid, r.offEx.join(' '));
 	console.log('异网交叉:', r.crossings, r.crossEx.join(' '));
+	console.log('同网内部交叉:', r.sameNetCrossings, r.sameCrossEx.join(' '));
+	console.log('同网共线重叠:', r.sameNetCollinear, r.sameCollEx.join(' '));
 }

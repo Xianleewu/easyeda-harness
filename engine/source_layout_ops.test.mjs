@@ -1,8 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { translateSourceCells, placeSourceAttributes, coLocateSourcePartAnnotations, reanchorSourceWireEndpoint, branchSourceWireLabel, replaceSingleSegmentSourceWire, findSourceLineSegment, mergeSourcePlans } from './source_layout_ops.mjs';
+import { translateSourceCells, sourceRegionRoots, placeSourceAttributes, coLocateSourcePartAnnotations, stackSourcePartAnnotations, reanchorSourceWireEndpoint, branchSourceWireLabel, replaceSingleSegmentSourceWire, findSourceLineSegment, mergeSourcePlans } from './source_layout_ops.mjs';
 
 const R=(type,id,atom)=>({head:{type,id},atom});
+
+test('annotation stacks derive an outside grid layout from real boxes while preserving catalog and source anchors',()=>{
+  const source=[R('COMPONENT','part',{x:100,y:-100}),
+    R('ATTR','des',{parentId:'part',key:'Designator',value:'P1',x:60,y:-70,valueVisible:true}),
+    R('ATTR','value',{parentId:'part',key:'Comment',value:'MODEL',x:60,y:-80,valueVisible:true})];
+  const body={minX:100,minY:90,maxX:130,maxY:110};
+  const geometry={components:[{designator:'P1',bbox:body,attrs:[
+    {key:'Designator',valueVisible:true,x:60,y:70,bbox:{minX:60,minY:70,maxX:70,maxY:78}},
+    {key:'Comment',valueVisible:true,x:60,y:80,bbox:{minX:60,minY:80,maxX:88,maxY:87}},
+  ]}]};
+  const result=stackSourcePartAnnotations(source,new Map(),geometry,['P1']);
+  assert.deepEqual(result.placements,[{rootId:'part',key:'Designator',x:100,y:70},{rootId:'part',key:'Comment',x:100,y:80}]);
+  assert.equal(result.edit.get('value').value,'MODEL');
+  assert.equal(result.edit.has('part'),false);
+  assert.equal(source[1].atom.x,60,'baseline remains immutable');
+  geometry.components[0].attrs[0].bbox={minX:60,minY:70,maxX:70,maxY:76.75};
+  geometry.components[0].attrs[1].bbox={minX:60,minY:78,maxX:88,maxY:89};
+  const rounded=stackSourcePartAnnotations(source,new Map(),geometry,['P1']);
+  assert.ok(rounded.placements[1].y+(89-78)<=body.minY-2,'rounding must retain body clearance');
+  assert.throws(()=>stackSourcePartAnnotations(source,new Map(),{components:[]},['P1']),/Missing unique/);
+  assert.throws(()=>stackSourcePartAnnotations(source,new Map(),geometry,['P1'],{grid:0}),/Invalid/);
+});
+
+test('annotation stacks subtract pin/wire shadows from the same-side corridor without candidate trials',()=>{
+  const source=[R('COMPONENT','part',{x:100,y:-100}),
+    R('ATTR','des',{parentId:'part',key:'Designator',value:'P1',x:80,y:-70,valueVisible:true}),
+    R('ATTR','value',{parentId:'part',key:'Comment',value:'MODEL',x:80,y:-80,valueVisible:true})];
+  const geometry={components:[{designator:'P1',bbox:{minX:100,minY:90,maxX:135,maxY:110},
+    pins:[{num:'2',x:120,y:80,rot:270,len:10}],attrs:[
+      {key:'Designator',valueVisible:true,x:80,y:70,bbox:{minX:80,minY:70,maxX:90,maxY:78}},
+      {key:'Comment',valueVisible:true,x:80,y:80,bbox:{minX:80,minY:80,maxX:108,maxY:87}},
+    ]}],wires:[{line:[120,50,120,80]}]};
+  const result=stackSourcePartAnnotations(source,new Map(),geometry,['P1']);
+  assert.deepEqual(result.placements,[{rootId:'part',key:'Designator',x:90,y:70},{rootId:'part',key:'Comment',x:90,y:80}]);
+});
 const records=[
   R('COMPONENT','part',{x:10,y:-20,rotation:90}),
   R('ATTR','name',{parentId:'part',key:'Name',x:5,y:-10,value:'part'}),
@@ -23,6 +58,17 @@ test('translateSourceCells rejects off-grid, missing and multiply owned roots',(
   assert.throws(()=>translateSourceCells(records,[{id:'a',roots:['part'],dx:1,dy:0}]),/off the 5-unit grid/);
   assert.throws(()=>translateSourceCells(records,[{id:'a',roots:['missing'],dx:5,dy:0}]),/Unknown source root/);
   assert.throws(()=>translateSourceCells(records,[{id:'a',roots:['part'],dx:5,dy:0},{id:'b',roots:['part'],dx:10,dy:0}]),/belongs to both/);
+});
+
+test('module roots include complete local wire and flag roots without following equal named stubs into peers',()=>{
+  const source=[R('COMPONENT','a',{}),R('COMPONENT','b',{}),R('WIRE','wa',{}),R('WIRE','wb',{}),R('COMPONENT','fa',{}),R('COMPONENT','fb',{})];
+  const geometry={components:[{id:'a',designator:'A1',pins:[{x:0,y:0}]},{id:'b',designator:'A2',pins:[{x:100,y:0}]}],
+    wires:[{id:'wa#0',net:'VCC',line:[0,0,20,0]},{id:'wb',net:'VCC',line:[100,0,120,0]}],
+    netflags:[{id:'fa',kind:'power',x:20,y:0},{id:'fb',kind:'power',x:120,y:0}]};
+  assert.deepEqual(sourceRegionRoots(source,geometry,['A1']),['a','wa','fa']);
+  geometry.wires[0].line=[0,0,100,0];
+  assert.throws(()=>sourceRegionRoots(source,geometry,['A1']),/shared physical corridor/);
+  assert.throws(()=>sourceRegionRoots(source,geometry,['A9']),/members missing/);
 });
 
 test('mergeSourcePlans rejects ambiguous edit/drop combinations',()=>{

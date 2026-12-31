@@ -205,3 +205,9 @@ node wf.mjs status 核对目标。准备修改原理图时运行 wf lint，
 - 出现 `EDA_NOT_CONNECTED` 时检查扩展权限、桥接状态面板和配对状态。
 - `EASYEDA_TOKEN_EVIDENCE is required`：先生成并填写项目私有证据文件。
 - receipt stale：源码、规则或证据已变化；重新运行 `wf lint`，不要复用旧回执。
+
+## 6. 候选预览和最终验收
+
+- 原理图离线预览使用 `node wf.mjs watch /私有目录/transform.mjs`。修改后查看候选图和修复队列。
+- `node wf.mjs audit` 在确定性检查通过后采集整页和各功能单元的画布。逐张检查后按[视觉复核说明](visual-review.md)填写外部记录，使用 `node wf.mjs review /私有目录/review.json` 验证。采集完毕仍需复核。
+- 保存回复中断时，先用 `node wf.mjs readback /私有目录/候选源.txt` 核对持久化结果，禁止重复提交。PCB 的计划、回读和验收参见 [PCB 规则](pcb-design-rules.md)。

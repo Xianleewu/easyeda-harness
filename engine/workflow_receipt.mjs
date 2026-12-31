@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { stableSourceContent } from './source_transaction.mjs';
+import {isDeepStrictEqual} from 'node:util';
 
 export const REQUIRED_RULE_FILES = Object.freeze([
   'AGENTS.md',
@@ -10,10 +11,24 @@ export const REQUIRED_RULE_FILES = Object.freeze([
   'docs/collab-queue.md',
   'docs/schematic-design-rules.md',
   'docs/schematic_design_rulebook.md',
+  'docs/visual-review.md',
 ]);
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const readUtf8 = file => readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+
+export const EXECUTION_ROOT_FILES=Object.freeze(['wf.mjs','compile.mjs','srccommit.mjs','assert_source.mjs','package-lock.json']);
+// Rule prose alone cannot bind a verdict: changing a detector or one of its
+// helpers invalidates prior receipts and visual reviews even on unchanged source.
+export function executionHashes(repo){
+ const files=[...EXECUTION_ROOT_FILES];
+ const visit=dir=>{for(const entry of readdirSync(path.join(repo,dir),{withFileTypes:true})){
+  const file=path.join(dir,entry.name);if(entry.isDirectory())visit(file);
+  else if(entry.isFile()&&entry.name.endsWith('.mjs')&&!entry.name.endsWith('.test.mjs'))files.push(file);
+ }};
+ visit('engine');visit('circuit_packs');
+ return ruleHashes(repo,files.sort());
+}
 
 export function ruleHashes(repo, files = REQUIRED_RULE_FILES) {
   return Object.fromEntries(files.map(file => [file, sha256(readUtf8(path.join(repo, file)))]));
@@ -33,6 +48,7 @@ export function createWorkflowReceipt({ repo, documentUuid, source, contextText,
     contextSha256: sha256(contextText),
     tokenEvidenceSha256: sha256(tokenEvidenceText),
     ruleSha256: ruleHashes(repo),
+    executionSha256:executionHashes(repo),
   };
 }
 
@@ -44,6 +60,7 @@ export function verifyWorkflowReceipt(receipt, { repo, documentUuid, source, con
   if (receipt?.contextSha256 !== sha256(contextText || '')) problems.push('workflow context changed since preflight');
   if (receipt?.tokenEvidenceSha256 !== sha256(tokenEvidenceText || '')) problems.push('token evidence changed since preflight');
   const currentRules = ruleHashes(repo);
+  if(!isDeepStrictEqual(receipt?.executionSha256,executionHashes(repo)))problems.push('workflow implementation changed since preflight');
   for (const [file, hash] of Object.entries(currentRules)) {
     if (receipt?.ruleSha256?.[file] !== hash) problems.push(`rule changed since preflight: ${file}`);
   }

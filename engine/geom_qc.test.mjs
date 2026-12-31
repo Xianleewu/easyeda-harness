@@ -2,8 +2,41 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { geomQC } from './geom_qc.mjs';
+import {checkWireThruText} from './token_conformance.mjs';
 
 const box = (minX, minY, maxX, maxY) => ({ minX, minY, maxX, maxY });
+
+test('library pin text participates in overlap and wire gates without rejecting its native body and shaft',()=>{
+ const model={components:[{id:'part',designator:'J9',bbox:box(100,100,140,140),attrs:[],
+  pins:[{num:'5',x:130,y:90,rot:270,len:10,labels:[
+   {id:'number',key:'Pin Number',value:'5',bbox:box(120,94,128,98)},
+   {id:'name',key:'Pin Name',value:'5',bbox:box(120,104,128,108)}]}]}],netflags:[],wires:[]};
+ assert.equal(geomQC(model).overlaps.length,0);
+ model.components[0].attrs=[{key:'Name',value:'MODEL',valueVisible:true,bbox:box(110,90,125,97)}];
+ const result=geomQC(model);
+ assert.equal(result.overlaps.length,1);
+ assert.equal(result.overlapDetails[0].a.tag,'pin:J9.5.Pin Number');
+ model.components[0].attrs=[];
+ assert.equal(checkWireThruText(model).conform,true);
+ model.wires=[{net:'OTHER_BUS',line:[100,96,140,96]}];
+ assert.equal(checkWireThruText(model).conform,false);
+});
+
+test('DR4/DR5 reject narrow rendered-text overlaps and retain exact edge contact', () => {
+	const first = { id:'first', designator:'A1', bbox:box(0,20,20,40), pins:[], attrs:[
+		{key:'Designator',valueVisible:true,bbox:box(0,0,9,8)}] };
+	const second = { id:'second', designator:'A2', bbox:box(30,20,50,40), pins:[], attrs:[
+		{key:'Comment',valueVisible:true,bbox:box(8,3,30,10)}] };
+	const model = {components:[first,second],wires:[],netflags:[]};
+	const result = geomQC(model);
+	assert.deepEqual(result.overlaps,['attr:A1.Designator x attr:A2.Comment']);
+	assert.equal(result.overlapDetails[0].a.parentId,'first');
+	assert.deepEqual(result.overlapDetails[0].b.bbox,box(8,3,30,10));
+	second.attrs[0].bbox = box(9,3,30,10);
+	assert.deepEqual(geomQC(model).overlaps,[],'touching edges are not intersections');
+	second.attrs[0].bbox = box(19,25,29,33);
+	assert.ok(geomQC(model).overlaps.some(s=>s==='A1 x attr:A2.Comment'));
+});
 
 test('standalone text is checked against bodies, other text and wires', () => {
 	const model = { components:[{designator:'U1',bbox:box(0,0,20,20),pins:[]}],
@@ -107,6 +140,21 @@ test('wireThruPin:外置引脚首段必须沿引脚轴向器件外逃逸', () =>
 	assert.ok(bad.wireThruPin.some(x => x.includes('pin-escape-inward J7.2')));
 });
 
+test('wireThruPin:二端器件也不得在引脚端回折或垂直转向', () => {
+	const component = { designator: 'D1', bbox: box(20, 10, 40, 30), pins: [
+		{ num: '1', x: 10, y: 20 }, { num: '2', x: 50, y: 20 },
+	] };
+	const good = geomQC({ components: [component], wires: [
+		{ net: 'A', line: [10, 20, 0, 20] }, { net: 'K', line: [50, 20, 60, 20] },
+	], netflags: [] });
+	assert.ok(!good.wireThruPin.some(x => x.includes('pin-escape-inward')));
+	const bad = geomQC({ components: [component], wires: [
+		{ net: 'A', line: [10, 20, 20, 20] }, { net: 'K', line: [50, 20, 50, 40] },
+	], netflags: [] });
+	assert.ok(bad.wireThruPin.some(x => x.includes('pin-escape-inward D1.1')));
+	assert.ok(bad.wireThruPin.some(x => x.includes('pin-escape-inward D1.2')));
+});
+
 test('wireThruPin:线不经过任何引脚 → 不报', () => {
 	const model = {
 		components: [{ designator: 'U1', bbox: box(0, 0, 20, 100), pins: [{ num: '1', x: 50, y: 50 }] }],
@@ -135,10 +183,20 @@ test('collinear:竖直同 x 异网重叠 → 报;同网重叠 / 端点相贴 →
 		{ net: 'A', line: [0, 100, 50, 100] }, { net: 'A', line: [30, 100, 80, 100] },
 	] });
 	assert.equal(same.collinear, 0, '同网重叠不是短路');
+	assert.equal(same.sameNetCollinear, 1, '同网重叠仍是不可接受的冗余几何');
 	const touch = geomQC({ components: [], netflags: [], wires: [
 		{ net: 'A', line: [0, 100, 50, 100] }, { net: 'B', line: [50, 100, 80, 100] },
 	] });
 	assert.equal(touch.collinear, 0, '端点相贴不算重叠');
+});
+
+test('sameNetCrossings:同网正交线内部相交也必须显式重构为端点分支', () => {
+	const r = geomQC({ components: [], netflags: [], wires: [
+		{ id: 'rail-a', net: 'N', line: [0, 20, 40, 20] },
+		{ id: 'rail-b', net: 'N', line: [20, 0, 20, 40] },
+	] });
+	assert.equal(r.crossings, 0, '同网不是电气异网交叉');
+	assert.equal(r.sameNetCrossings, 1, '但内部十字是视觉/拓扑硬失败');
 });
 
 test('endpointShort:两条异网线共享端点 → 报短路;同网相接 → 不报', () => {
@@ -181,8 +239,10 @@ test('回归:既有字段仍在(含 collinear/endpointShort/endpointOnWire 短�
 	assert.deepEqual(r.overlaps, []);
 	assert.deepEqual(r.wireThruComp, []);
 	assert.equal(r.crossings, 0);
+	assert.equal(r.sameNetCrossings, 0);
 	assert.deepEqual(r.wireThruPin, []);
 	assert.equal(r.collinear, 0);
+	assert.equal(r.sameNetCollinear, 0);
 	assert.equal(r.endpointShort, 0);
 	assert.equal(r.endpointOnWire, 0);
 });

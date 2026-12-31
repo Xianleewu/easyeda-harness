@@ -29,8 +29,8 @@ export function loadCompileContext({ artifactDir, repo }) {
 	if (String(report?.document?.uuid || '') !== documentUuid)
 		throw new Error('Workflow report belongs to a different document');
 	const baselineReport = report.live || report.afterGate;
-	if (!baselineReport?.geometryArtifact || !baselineReport?.netlistArtifact)
-		throw new Error('Workflow report lacks live geometry/netlist evidence');
+	if (!baselineReport?.geometryArtifact)
+		throw new Error('Workflow report lacks live geometry evidence');
 	const componentTypes = report.componentTypes;
 	if (!componentTypes || typeof componentTypes !== 'object' || Array.isArray(componentTypes))
 		throw new Error('Workflow report lacks component type evidence');

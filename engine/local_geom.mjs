@@ -10,7 +10,14 @@ export function localGeom(s) {
 	const sr = s.rotation || 0, sm = s.mirror || false;
 	const localPins = (s.pins || []).map(p => {
 		const [lx, ly] = localOffset(p.x, p.y, s.x, s.y, sr, sm);
-		return { num: p.num, name: p.name, type: p.type, noConnected: !!p.noConnected, ldx: lx, ldy: ly };
+		const shaft = {};
+		if (p.len != null) shaft.len = p.len;
+		if (Number.isFinite(p.rot)) {
+			const angle=p.rot*Math.PI/180;
+			const [dx,dy]=localOffset(s.x+Math.cos(angle),s.y+Math.sin(angle),s.x,s.y,sr,sm);
+			shaft.localRot=(Math.round(Math.atan2(dy,dx)*180/Math.PI)+360)%360;
+		}
+		return { num: p.num, name: p.name, type: p.type, noConnected: !!p.noConnected, ldx: lx, ldy: ly, ...shaft };
 	});
 	const localBody = s.bbox ? inverseBBox(s.bbox, s.x, s.y, sr, sm) : null;
 	const localAttrs = (s.attrs || []).map(a => {
@@ -31,7 +38,14 @@ export function placeGeom(lg, x, y, rotation = 0, mirror = false) {
 	 * 使 T-GRID(脚 %grid)按真实整数判,不被 FP 噪声误伤。 */
 	const pins = lg.localPins.map(p => {
 		const [gx, gy] = placePin(p.ldx, p.ldy, x, y, rot, mir);
-		return { num: p.num, name: p.name, type: p.type, noConnected: p.noConnected, x: Math.round(gx), y: Math.round(gy) };
+		const shaft = {};
+		if (p.len != null) shaft.len = p.len;
+		if (Number.isFinite(p.localRot)) {
+			const angle=p.localRot*Math.PI/180;
+			const [dx,dy]=placePin(Math.cos(angle),Math.sin(angle),0,0,rot,mir);
+			shaft.rot=(Math.round(Math.atan2(dy,dx)*180/Math.PI)+360)%360;
+		}
+		return { num: p.num, name: p.name, type: p.type, noConnected: p.noConnected, x: Math.round(gx), y: Math.round(gy), ...shaft };
 	});
 	const bbox = lg.localBody ? placeBBox(lg.localBody, x, y, rot, mir) : null;
 	const attrs = lg.localAttrs.map(a => {

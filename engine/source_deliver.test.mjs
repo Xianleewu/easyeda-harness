@@ -91,6 +91,16 @@ test('build_source:重建 WIRE+LINE+可见 NET 标签(端点吻合 netflag → �
 	assert.equal(net.atom.align, 'LEFT_BOTTOM', '左侧标签须按 DR11 使用左下外缘原点并朝电路展开');
 });
 
+test('build_source:有名局部直连缺模型标签时失败关闭',()=>{
+	const local={components:model.components,wires:[{line:[200,300,240,300],net:'LOCAL_A'}],netflags:[]};
+	assert.throws(()=>build_source(makeBase(),local),/missing an explicit model netflag/);
+});
+
+test('build_source:纯竖向命名根同样不得在写出阶段猜标签位置',()=>{
+	const vertical={components:[],wires:[{line:[100,100,100,160],net:'LOCAL_B'}],netflags:[]};
+	assert.throws(()=>build_source(makeBase(),vertical),/missing an explicit model netflag/);
+});
+
 test('build_source:功能块框 → 每块一虚线圆角 RECT(源);标题不进源(走 API,源/自定义ATTR不渲染)', () => {
 	const m = { ...model, blocks: [{ title: 'BLK_X', bbox: { minX: 100, minY: 200, maxX: 300, maxY: 400 } }] };
 	const out = parse(build_source(makeBase(), m));
@@ -145,8 +155,26 @@ const flagModel = {
 	],
 };
 
-test('build_source(opts.netflag):power/ground → 符号 COMPONENT,sig → 文本标签', () => {
-	const out = parse(build_source(makeBase(), flagModel, { netflag: NF }));
+function withApiStagedFlags(base, flags, nf = NF, idPrefix = 'api-flag') {
+	let ticket = 100;
+	const rows = [];
+	for (const [i, f] of flags.filter(f => f.kind === 'power' || f.kind === 'ground').entries()) {
+		const id = `${idPrefix}-${i}`, x = f.x ?? f.textX, y = f.y ?? f.textY;
+		const rotation = Number(f.rotation) || 0, symbol = nf[f.kind].symbol, device = nf[f.kind].device;
+		const offset = rotation === 90 ? [30, 0] : rotation === 180 ? [0, -30] : rotation === 270 ? [-30, 0] : [0, 30];
+		rows.push(L({type:'COMPONENT',ticket:ticket++,id},{partId:nf.partId,x,y:-y,rotation,isMirror:false,zIndex:20+i}));
+		rows.push(L({type:'ATTR',ticket:ticket++,id:`${id}-symbol`},{parentId:id,key:'Symbol',value:symbol,x:x+offset[0],y:-y+offset[1],valueVisible:false}));
+		rows.push(L({type:'ATTR',ticket:ticket++,id:`${id}-device`},{parentId:id,key:'Device',value:device,valueVisible:false}));
+		rows.push(L({type:'ATTR',ticket:ticket++,id:`${id}-name`},{parentId:id,key:'Name',value:f.net,x,y:-y,valueVisible:true}));
+		rows.push(L({type:'ATTR',ticket:ticket++,id:`${id}-gnn`},{parentId:id,key:'Global Net Name',value:f.net,x,y:-y,valueVisible:true}));
+	}
+	return `${base}|\n${rows.join('\n')}`.replace(/\|$/, '');
+}
+
+const stagedOptions = { netflag:NF, preserveNetflags:true };
+
+test('build_source reuses wf api staged power/ground symbols and emits signal labels', () => {
+	const out = parse(build_source(withApiStagedFlags(makeBase(), flagModel.netflags), flagModel, stagedOptions));
 	const nfComps = out.filter(r => r.type === 'COMPONENT' && r.atom.partId === 'pidNF');
 	assert.equal(nfComps.length, 2, '2 个 netflag 符号(GND+VCC_A)');
 	const gnn = out.filter(r => r.type === 'ATTR' && r.atom.key === 'Global Net Name');
@@ -166,7 +194,7 @@ test('build_source(opts.netflag):power/ground → 符号 COMPONENT,sig → 文�
 
 test('build_source:允许内置地符号隐藏冗余网名但保留网络绑定', () => {
 	const model = { ...flagModel, netflags: flagModel.netflags.map(f => f.kind === 'ground' ? { ...f, nameVisible: false } : f) };
-	const out = parse(build_source(makeBase(), model, { netflag: NF }));
+	const out = parse(build_source(withApiStagedFlags(makeBase(), model.netflags), model, stagedOptions));
 	const gnd = out.find(r => r.type === 'ATTR' && r.atom.key === 'Global Net Name' && r.atom.value === 'GND');
 	assert.ok(gnd);
 	assert.equal(gnd.atom.valueVisible, false);
@@ -176,12 +204,13 @@ test('build_source:side-facing supply preserves pose and centered outward name',
 	const model={components:[],wires:[{line:[100,50,130,50],net:'VCC_A'}],netflags:[{
 		kind:'power',net:'VCC_A',x:100,y:50,textX:85,textY:50,rotation:90,nameSide:'left',nameVisible:true,
 	}]};
-	const out=parse(build_source(makeBase(),model,{netflag:NF}));
+	const out=parse(build_source(withApiStagedFlags(makeBase(),model.netflags),model,stagedOptions));
 	const gnn=out.find(r=>r.type==='ATTR'&&r.atom.key==='Global Net Name'&&r.atom.value==='VCC_A');
 	const comp=out.find(r=>r.type==='COMPONENT'&&r.head.id===gnn.atom.parentId);
 	const symbol=out.find(r=>r.type==='ATTR'&&r.atom.parentId===comp.head.id&&r.atom.key==='Symbol');
 	assert.equal(comp.atom.rotation,90);
 	assert.deepEqual([gnn.atom.x,gnn.atom.y,gnn.atom.align],[85,-50,'RIGHT_MIDDLE']);
+	assert.equal(gnn.atom.rotation,0);
 	assert.deepEqual([symbol.atom.x,symbol.atom.y],[130,-50]);
 });
 
@@ -197,17 +226,41 @@ test('build_source: shared page partId does not delete ordinary components or th
 	const records = parse(base);
 	const part = records.find(r => r.type === 'COMPONENT' && r.head.id !== 'frame1');
 	const nf = { ...NF, partId: part.atom.partId };
-	const out = parse(build_source(base, flagModel, { netflag: nf }));
+	const out = parse(build_source(withApiStagedFlags(base, flagModel.netflags, nf), flagModel, {netflag:nf,preserveNetflags:true}));
 	assert.ok(out.some(r => r.head.id === part.head.id));
 	assert.ok(out.some(r => r.head.id === 'frame1'));
+});
+
+test('build_source rejects bare source-created netflags before any live write', () => {
+	assert.throws(() => build_source(makeBase(), flagModel, {netflag:NF}), /must be instantiated through wf api/);
+});
+
+test('build_source trusts exact wf api instance ids when library symbol UUIDs change', () => {
+	const stale={partId:NF.partId,ground:{symbol:'stale-ground'},power:{symbol:'stale-power'}};
+	const base=withApiStagedFlags(makeBase(),flagModel.netflags,NF);
+	const instances=flagModel.netflags.filter(f=>f.kind==='power'||f.kind==='ground')
+		.map((f,index)=>({id:`api-flag-${index}`,kind:f.kind}));
+	const out=parse(build_source(base,flagModel,{netflag:stale,preserveNetflags:true,netflagInstances:instances}));
+	assert.equal(out.filter(r=>r.type==='COMPONENT'&&r.atom.partId===NF.partId).length,2);
+});
+
+test('build_source retires old flags when wf api provides an exact replacement set', () => {
+	const legacy={partId:NF.partId,ground:{symbol:'resolved-legacy-ground',device:'legacy-gnd'},power:{symbol:'resolved-legacy-power',device:'legacy-pwr'}};
+	const old=withApiStagedFlags(makeBase(),flagModel.netflags,legacy,'old-flag');
+	const staged=withApiStagedFlags(old,flagModel.netflags,NF,'new-flag');
+	const instances=flagModel.netflags.filter(f=>f.kind==='power'||f.kind==='ground')
+		.map((f,index)=>({id:`new-flag-${index}`,kind:f.kind}));
+	const out=parse(build_source(staged,flagModel,{...stagedOptions,netflagInstances:instances}));
+	assert.equal(out.filter(r=>String(r.head.id).startsWith('old-flag-')).length,0);
+	assert.equal(out.filter(r=>r.type==='COMPONENT'&&String(r.head.id).startsWith('new-flag-')).length,2);
 });
 
 test('writer rejects a ground symbol on a signal even when its net name is valid', () => {
 	assert.throws(() => build_source(makeBase(), { components: [], wires: [],
 		netflags: [{ kind: 'ground', net: 'SIGNAL_A', x: 0, y: 0 }] }, { netflag: NF }), /role mismatch/);
-	assert.doesNotThrow(() => build_source(makeBase(), { components: [], wires: [],
-		netflags: [{ kind: 'power', net: 'CUSTOM_RAIL', x: 0, y: 0 }] },
-		{ netflag: NF, netRoles: { CUSTOM_RAIL: 'power' } }));
+	const custom={ components: [], wires: [], netflags: [{ kind: 'power', net: 'CUSTOM_RAIL', x: 0, y: 0 }] };
+	assert.doesNotThrow(() => build_source(withApiStagedFlags(makeBase(),custom.netflags), custom,
+		{ netflag: NF, preserveNetflags:true, netRoles: { CUSTOM_RAIL: 'power' } }));
 });
 
 test('build_source:框架与 DOCHEAD/CANVAS 原样保留,末行无结尾 |', () => {

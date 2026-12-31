@@ -44,9 +44,9 @@ function parse_source(src) {
 const fmt_line = (head, atom) => `${JSON.stringify(head)}||${JSON.stringify(atom)}|`;
 
 /* base = 原始文档源字符串;model = structuredLayout 产出(components/wires/netflags,屏幕系)。
- * opts.netflag = { partId, ground:{symbol,device}, power:{symbol,device} }:电源/地符号(netflag)的库 uuid,
- *   由投递侧探测 createNetFlag 实得(引擎不硬编 uuid)。给定时,kind 为 power/ground 的网标用【符号 COMPONENT】
- *   渲染(电源朝上/地朝下,符号脚=origin 落桩末端 → 连通由桩的隐藏 NET 名 + 符号 Global Net Name 双保);
+ * opts.netflag = { partId, ground:{symbol,device}, power:{symbol,device} }:电源/地符号(netflag)的库 uuid。
+ * opts.preserveNetflags=true 时只复用本次 wf api 阶段已实例化、保存并回读的真实符号；源码不能凭绑定
+ *   属性创建新库图元，裸 COMPONENT 虽会被 setDocumentSource 暂时接受，却会在重开时被 EasyEDA 丢弃。
  *   否则该网标退化为可见文本标签(优雅降级)。kind=sig 一律文本标签。
  * 返回完整新文档源字符串(可直接 setDocumentSource)。 */
 export function build_source(base, model, opts = {}) {
@@ -60,6 +60,13 @@ export function build_source(base, model, opts = {}) {
 	const recs = parse_source(base);
 	const nf = opts.netflag;
 	const sym_kind = k => (nf && (k === 'power' || k === 'ground')) ? k : null;
+	const stagedKinds = new Map((opts.netflagInstances || []).map(instance => {
+		if (!instance?.id || !['power','ground'].includes(instance.kind)) throw new Error('Invalid wf api netflag instance evidence');
+		return [String(instance.id), instance.kind];
+	}));
+	const desiredSymFlags = (model.netflags || []).filter(f => sym_kind(f.kind));
+	if (desiredSymFlags.length && opts.preserveNetflags !== true)
+		throw new Error('Power/ground netflags must be instantiated through wf api and passed with preserveNetflags=true');
 
 	/* 组件 id → 其 Designator 值(判断该 ATTR 是否真件子标注、用于按 model 重定位) */
 	const wire_ids = new Set(recs.filter(r => r.type === 'WIRE').map(r => r.head.id));
@@ -68,8 +75,45 @@ export function build_source(base, model, opts = {}) {
 	// V3 pages may share a partId between ordinary parts, the sheet and net flags.
 	// Identify flags by their symbol binding; partId alone is not a component type.
 	const flagSymbols = new Set(nf ? [nf.ground?.symbol, nf.power?.symbol].filter(Boolean) : []);
-	const nf_sym_ids = new Set(recs.filter(r => r.type === 'ATTR' && r.atom.key === 'Symbol'
-		&& flagSymbols.has(r.atom.value)).map(r => r.atom.parentId));
+	const nf_sym_ids = new Set([
+		...stagedKinds.keys(),
+		// An exact API instance set proves which flags survive this transaction.
+		// Retire every other source component carrying Global Net Name semantics;
+		// resolved library Symbol UUIDs can differ from the caller's donor UUID.
+		...(stagedKinds.size ? recs.filter(r => r.type === 'ATTR' && r.atom.key === 'Global Net Name'
+			&& r.atom.parentId).map(r => String(r.atom.parentId)) : []),
+		...recs.filter(r => r.type === 'ATTR' && r.atom.key === 'Symbol'
+			&& flagSymbols.has(r.atom.value)).map(r => r.atom.parentId),
+	]);
+	const attrs_by_parent = new Map();
+	for (const r of recs) if (r.type === 'ATTR' && r.atom.parentId) {
+		if (!attrs_by_parent.has(r.atom.parentId)) attrs_by_parent.set(r.atom.parentId, []);
+		attrs_by_parent.get(r.atom.parentId).push(r);
+	}
+	const stagedFlagFor = new Map();
+	if (desiredSymFlags.length) {
+		// Exact wf api instance ids are the only eligible donors for a staged
+		// replacement. Older flags stay in nf_sym_ids so the candidate retires
+		// them, but they do not make the new staged set look over-complete.
+		const staged = recs.filter(r => r.type === 'COMPONENT' && nf_sym_ids.has(r.head.id) &&
+			(!stagedKinds.size || stagedKinds.has(String(r.head.id)))).map(r => {
+			const own = attrs_by_parent.get(r.head.id) || [];
+			const symbol = own.find(a => a.atom.key === 'Symbol')?.atom.value;
+			const kind = stagedKinds.get(r.head.id) || (symbol === nf.power?.symbol ? 'power' : symbol === nf.ground?.symbol ? 'ground' : null);
+			return { record:r, kind, net:String(own.find(a => a.atom.key === 'Global Net Name')?.atom.value || '') };
+		});
+		const unused = new Set(staged.map((_, i) => i));
+		for (const f of desiredSymFlags) {
+			const x = f.x ?? f.textX, y = f.y ?? f.textY, rotation = ((Number(f.rotation) || 0) % 360 + 360) % 360;
+			const index = staged.findIndex((s, i) => unused.has(i) && s.kind === f.kind && s.net === String(f.net) &&
+				Math.abs(Number(s.record.atom.x) - x) <= 1e-6 && Math.abs(Number(s.record.atom.y) + y) <= 1e-6 &&
+				(((Number(s.record.atom.rotation) || 0) % 360 + 360) % 360) === rotation);
+			if (index < 0) throw new Error(`Missing wf api staged ${f.kind} netflag ${f.net}@${x},${y} r${rotation}`);
+			unused.delete(index);
+			stagedFlagFor.set(staged[index].record.head.id, f);
+		}
+		if (unused.size) throw new Error(`wf api staged ${unused.size} unexpected netflags; stage must exactly match the model`);
+	}
 	const des_of_comp = new Map();
 	for (const r of recs) {
 		if (r.type === 'ATTR' && r.atom && r.atom.key === 'Designator' && r.atom.parentId) {
@@ -100,7 +144,7 @@ export function build_source(base, model, opts = {}) {
 			continue;
 		}
 		if (r.type === 'WIRE' || r.type === 'LINE') continue;        /* 旧线全删 */
-		if (nf_sym_ids.has(r.head.id)) continue;                     /* 旧网标符号 COMPONENT:删(本次重建) */
+		if (nf_sym_ids.has(r.head.id) && !stagedFlagFor.has(r.head.id)) continue; /* 非本次 API stage 旗标:删 */
 		if (r.type === 'COMPONENT') {
 			const des = des_of_comp.get(r.head.id);
 			const m = des ? model_by_des.get(des) : null;
@@ -110,7 +154,24 @@ export function build_source(base, model, opts = {}) {
 		}
 		if (r.type === 'ATTR') {
 			if (wire_ids.has(r.atom.parentId)) continue;             /* 挂在旧线上的 NET/Relevance:删 */
-			if (nf_sym_ids.has(r.atom.parentId)) continue;           /* 旧网标符号的子 ATTR(Symbol/Device/Name/Global Net Name):删 */
+			if (nf_sym_ids.has(r.atom.parentId) && !stagedFlagFor.has(r.atom.parentId)) continue;
+			if (stagedFlagFor.has(r.atom.parentId)) {
+				const f = stagedFlagFor.get(r.atom.parentId), fx = f.x ?? f.textX, fy = f.y ?? f.textY;
+				if (r.atom.key === 'Name') {
+					lines.push(fmt_line(r.head, { ...r.atom, value:f.net, valueVisible:false, keyVisible:false }));
+					continue;
+				}
+				if (r.atom.key === 'Global Net Name') {
+					const pose=((Number(f.rotation)||0)%360+360)%360;
+					const vA = f.kind === 'ground' ? 'TOP' : 'BOTTOM';
+					const hA = f.nameSide === 'left' ? 'RIGHT' : f.nameSide === 'right' ? 'LEFT' : 'CENTER';
+					const align=(pose===90||pose===270)?`${hA}_MIDDLE`:`${hA}_${vA}`;
+					lines.push(fmt_line(r.head, { ...r.atom, value:f.net, valueVisible:f.nameVisible !== false,
+						keyVisible:false, x:Number.isFinite(f.textX)?f.textX:fx,
+						y:Number.isFinite(f.textY)?flip_y(f.textY):flip_y(fy), rotation:0, align }));
+					continue;
+				}
+			}
 			if (opts.ncPins && r.atom.key === 'NO_CONNECT') continue; /* 旧 NO_CONNECT:删(下方按完整无网脚集重发,幂等;漏标脚补上 → DRC 悬空 warn 清零) */
 			const m_attrs = model_attr_for.get(r.atom.parentId);
 			const ma = m_attrs && m_attrs.get(r.atom.key);
@@ -180,43 +241,17 @@ export function build_source(base, model, opts = {}) {
 				fontWeight: null, italic: null, underline: null, align, value: net,
 				keyVisible: false, valueVisible: true, key: 'NET', fillColor: null, parentId: wire_id, zIndex: 3,
 			}));
+		} else {
+			const hasSymbolFlag=sym_flags.some(f=>group.some(s=>[s.a,s.b].some(p=>pt_key(p[0],p[1])===pt_key(f.x??f.textX,f.y??f.textY))));
+			// EasyEDA forces every nonempty NET attribute visible after import.
+			// Placement belongs to the layout model, where clearances are known;
+			// the serializer must not guess a label location at write time.
+			if(net&&!hasSymbolFlag)throw new Error(`Named wire ${net} is missing an explicit model netflag`);
 		}
 	}
 
-	/* 4) 电源/地符号(netflag COMPONENT + 子 ATTR)。符号脚=origin,放在桩末端(=该网标位置)→ 脚落桩上连通。
-	 *    电源默认朝上、地默认朝下(rotation 0)。子 ATTR:Symbol(图形uuid)/Device/Relevance/Name(可见=网名)/Global Net Name(网绑定)。
-	 *    attr 源-y 偏移按 createNetFlag 实测复刻(地:Name 在下;电源:Name 在上)。 */
+	/* 4) 电源/地符号已由 wf api 在本事务的 stage 中真实实例化；此处只保留并编辑其绑定属性。 */
 	let zf = 62255;
-	const NF_DY = { ground: { sym: 30, name: 0 }, power: { sym: 30, name: 0 } };
-	for (const f of sym_flags) {
-		const lib = nf[f.kind];
-		if (!lib) continue;
-		const fx = f.x ?? f.textX, fy = f.y ?? f.textY;
-		const ox = fx, oy = flip_y(fy);                       /* 符号 origin(源坐标)= 脚位 */
-		const cid = new_id();
-		const dy = NF_DY[f.kind] || NF_DY.ground;
-		const pose=((Number(f.rotation)||0)%360+360)%360;
-		lines.push(fmt_line({ type: 'COMPONENT', ticket: next_ticket(), id: cid },
-			{ partId: nf.partId, x: ox, y: oy, rotation: pose, isMirror: false, attrs: {}, zIndex: zf++ }));
-		const attr = (key, value, vis, ax, ay, z, align = null) => lines.push(fmt_line({ type: 'ATTR', ticket: next_ticket(), id: new_id() },
-			{ x: ax, y: ay, rotation: null, color: null, fontFamily: null, fontSize: null, fontWeight: null,
-				italic: null, underline: null, align, value, keyVisible: false, valueVisible: vis, key, fillColor: null, parentId: cid, zIndex: z }));
-		const symbolOffset=pose===90?[dy.sym,0]:pose===180?[0,-dy.sym]:pose===270?[-dy.sym,0]:[0,dy.sym];
-		attr('Symbol', lib.symbol, false, ox+symbolOffset[0], oy+symbolOffset[1], 26);
-		attr('Device', lib.device, false, null, null, 40);
-		attr('Relevance', '[]', false, null, null, 5);
-		/* ★实验(照 RK Power Port):Name vis=false(不靠 Name 文字显名→治穿线);网名靠 Global Net Name vis=true 显,
-		 *   align CENTER_BOTTOM(锚中下、文字向上=在符号上方、不被连接线穿)。验:a649 能否这样显名+不穿线。 */
-		attr('Name', f.net, false, ox, oy + dy.name, 6, 'CENTER_MIDDLE');
-		/* GNN 显名:竖向 power 在 glyph【上方】(BOTTOM 文字向上)、ground 在【下方】(TOP);水平默认 CENTER,
-		 *   f.nameSide 给定时朝【外缘】(left→锚右 RIGHT 文字向左、right→锚左 LEFT 文字向右)避开 comb jog(治 T-NOTHRU-TEXT)。 */
-		const vA = f.kind === 'ground' ? 'TOP' : 'BOTTOM';
-		const hA = f.nameSide === 'left' ? 'RIGHT' : f.nameSide === 'right' ? 'LEFT' : 'CENTER';
-		const side=pose===90||pose===270;
-		const nameAlign=side?`${hA}_MIDDLE`:`${hA}_${vA}`;
-		const nameX=Number.isFinite(f.textX)?f.textX:ox,nameY=Number.isFinite(f.textY)?flip_y(f.textY):oy+dy.name;
-		attr('Global Net Name', f.net, f.nameVisible !== false, nameX, nameY, 7, nameAlign);
-	}
 
 	/* 5) 功能块虚线圆角【框边】RECT(model.blocks=[{title,bbox}],屏幕系)。
 	 *    RECT 是非电气原语,readGeometry 不读 → 不进裁判几何(不会因框套件产生假重叠)。

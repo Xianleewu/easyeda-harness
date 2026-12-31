@@ -15,13 +15,29 @@ const onSegment = (x,y,line,eps=1e-6) => {
 	return false;
 };
 
-export function buildRegionEvidence(model, definitions, { padding = 10, requireComplete = false } = {}) {
+// A declared functional anchor is measured from the current complete model,
+// never inherited from a caller's cached box. Supply and support envelopes do
+// not determine the main reading axis when a real body has been selected.
+export function readingRowBox(model,region) {
+	const anchor=region.readingRow?.anchor;
+	if(anchor===undefined)return region.contentBox||region.actualBox||region.box;
+	if(typeof anchor!=='string'||!region.members?.includes(anchor))return null;
+	const parts=(model.components||[]).filter(c=>c.designator===anchor);
+	return parts.length===1&&finiteBox(parts[0].bbox)?{...parts[0].bbox}:null;
+}
+
+export function buildRegionEvidence(model, definitions, { padding = 10, requireComplete = false, allowMissingMembers = false } = {}) {
 	const defs=(definitions||[]).map(d=>({...d,id:d.id||d.name||d.role||'?',members:[...(d.members||[])]}));
 	const componentByRef=new Map((model.components||[]).map(c=>[c.designator,c]));
-	const regionOfRef=new Map();
+	const regionOfRef=new Map(),missingByRegion=new Map();
 	for(const d of defs)for(const ref of d.members){
 		if(regionOfRef.has(ref))throw new Error(`Component belongs to multiple regions: ${ref}`);
-		if(!componentByRef.has(ref))throw new Error(`Region member is missing: ${ref}`);
+		if(!componentByRef.has(ref)){
+			if(!allowMissingMembers)throw new Error(`Region member is missing: ${ref}`);
+			if(!missingByRegion.has(d.id))missingByRegion.set(d.id,[]);
+			missingByRegion.get(d.id).push(ref);
+			continue;
+		}
 		regionOfRef.set(ref,d.id);
 	}
 	if(requireComplete){
@@ -30,7 +46,7 @@ export function buildRegionEvidence(model, definitions, { padding = 10, requireC
 	}
 	const boxes=new Map(defs.map(d=>[d.id,emptyBox()]));
 	for(const d of defs)for(const ref of d.members){
-		const c=componentByRef.get(ref),box=boxes.get(d.id); extend(box,c.bbox);
+		const c=componentByRef.get(ref),box=boxes.get(d.id);if(!c)continue;extend(box,c.bbox);
 		for(const a of c.attrs||[])if((a.valueVisible||a.keyVisible)&&a.bbox&&
 			(a.bbox.maxX>a.bbox.minX||a.bbox.maxY>a.bbox.minY))extend(box,a.bbox);
 	}
@@ -56,7 +72,11 @@ export function buildRegionEvidence(model, definitions, { padding = 10, requireC
 		// supply names elsewhere on the sheet are logically common, but they do
 		// not turn each disconnected flag branch into a page-wide corridor.
 		// Signal-label branches keep the grouped-net corridor behavior below.
-		const localFlags=(model.netflags||[]).filter(f=>f.kind!=='sig'&&String(f.net||'')===g.net&&g.ws.some(w=>onSegment(f.x??f.textX,f.y??f.textY,w.line||[])));
+		// The runtime wire API can leave supply/ground roots unnamed even when
+		// a real flag electrically names them. Geometry ownership must still
+		// include that physically attached flag and its visible name/body.
+		const attached=f=>(!g.net||String(f.net||'')===g.net)&&g.ws.some(w=>onSegment(f.x??f.textX,f.y??f.textY,w.line||[]));
+		const localFlags=(model.netflags||[]).filter(f=>f.kind!=='sig'&&attached(f));
 		const allOwners=localFlags.length?g.owners:(g.net?(ownersByNet.get(g.net)||g.owners):g.owners);
 		if(allOwners.size!==1)continue;
 		const id=[...allOwners][0],box=boxes.get(id); if(!box)continue;
@@ -67,14 +87,20 @@ export function buildRegionEvidence(model, definitions, { padding = 10, requireC
 			for(const a of w.attrs||[])if((a.valueVisible||a.keyVisible)&&a.bbox&&
 				(a.bbox.maxX>a.bbox.minX||a.bbox.maxY>a.bbox.minY))extend(box,a.bbox);
 		}
-		for(const f of model.netflags||[])if(String(f.net||'')===g.net&&g.ws.some(w=>onSegment(f.x??f.textX,f.y??f.textY,w.line||[]))){
+		for(const f of model.netflags||[])if(attached(f)){
 			if(f.bbox&&(f.bbox.maxX>f.bbox.minX||f.bbox.maxY>f.bbox.minY))extend(box,f.bbox);
 			if(f.nameBox&&(f.nameBox.maxX>f.nameBox.minX||f.nameBox.maxY>f.nameBox.minY))extend(box,f.nameBox);
 		}
 	}
 	return defs.map(d=>{
 		const contentBox=boxes.get(d.id);
-		if(!finiteBox(contentBox))throw new Error(`Region has no measurable content: ${d.id}`);
-		return {...d,contentBox,box:{minX:contentBox.minX-padding,minY:contentBox.minY-padding,maxX:contentBox.maxX+padding,maxY:contentBox.maxY+padding}};
+		const missingMembers=missingByRegion.get(d.id)||[];
+		if(!finiteBox(contentBox)){
+			if(!allowMissingMembers)throw new Error(`Region has no measurable content: ${d.id}`);
+			return {...d,missingMembers,contentBox:null,box:null};
+		}
+		return {...d,missingMembers,contentBox,
+			...(d.readingRow?.anchor!==undefined?{readingBox:readingRowBox(model,d)}:{}),
+			box:{minX:contentBox.minX-padding,minY:contentBox.minY-padding,maxX:contentBox.maxX+padding,maxY:contentBox.maxY+padding}};
 	});
 }

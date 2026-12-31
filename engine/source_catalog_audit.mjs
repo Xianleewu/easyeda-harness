@@ -1,16 +1,19 @@
+import {componentBinding} from './source_binding_identity.mjs';
 import {readRecords} from './source_transaction.mjs';
 
 const BINDING_KEYS=Object.freeze(['Symbol','Device','Footprint','Supplier','Supplier Part','Manufacturer','Manufacturer Part',
   'LCSC Part Name','Supplier Footprint','JLCPCB Part Class','Datasheet','Value','Name','Tolerance','Voltage Rating',
   'Temperature Coefficient','Add into BOM','Convert to PCB']);
 
-function parts(source){
+function sourceComponents(source){
   if(typeof source!=='string'||!source.trim())return[];
-  const records=readRecords(source),attrs=new Map();
-  for(const r of records)if(r.head.type==='ATTR'&&r.atom.parentId){if(!attrs.has(r.atom.parentId))attrs.set(r.atom.parentId,new Map());attrs.get(r.atom.parentId).set(r.atom.key,r.atom.value??null);}
-  return records.filter(r=>r.head.type==='COMPONENT'&&attrs.get(r.head.id)?.get('Designator')).map(r=>({id:r.head.id,partId:r.atom.partId||'',
-    designator:String(attrs.get(r.head.id).get('Designator')),attrs:attrs.get(r.head.id)}));
+  const records=readRecords(source),attrs=new Map(),parents=new Map(records.filter(r=>r.head.type==="COMPONENT").map(r=>[r.head.id,r.atom]));
+  for(const r of records)if(r.head.type==='ATTR'&&r.atom.parentId){if(!attrs.has(r.atom.parentId))attrs.set(r.atom.parentId,new Map());attrs.get(r.atom.parentId).set(r.atom.key,componentBinding(parents.get(r.atom.parentId),r.atom)??null);}
+  return records.filter(r=>r.head.type==='COMPONENT').map(r=>({id:r.head.id,partId:r.atom.partId||'',
+    designator:String(attrs.get(r.head.id)?.get('Designator')||''),attrs:attrs.get(r.head.id)||new Map()}));
 }
+
+const parts=source=>sourceComponents(source).filter(p=>p.designator);
 
 function sameBinding(a,b){return a.partId===b.partId&&BINDING_KEYS.every(k=>(a.attrs.get(k)??null)===(b.attrs.get(k)??null));}
 
@@ -30,25 +33,46 @@ function verifiedRepair(changes,repair){
   });
 }
 
-export function auditSourceCatalogBindings(beforeSource,candidateSource,{bindingRepairs={}}={}){
-  const before=parts(beforeSource),candidate=parts(candidateSource),priorById=new Map(before.map(p=>[p.id,p]));
+export function auditSourceCatalogBindings(beforeSource,candidateSource,{bindingRepairs={},authorizedRemovals=[]}={}){
+  const before=parts(beforeSource),candidate=parts(candidateSource),priorById=new Map(sourceComponents(beforeSource).map(p=>[p.id,p]));
   const findings=[],rows=[];
   for(const placed of candidate){
     const prior=priorById.get(placed.id);
     if(prior){
-      const changes=[];
-      if(prior.partId!==placed.partId)changes.push({key:'partId',before:prior.partId,current:placed.partId});
-      for(const key of BINDING_KEYS)if((prior.attrs.get(key)??null)!==(placed.attrs.get(key)??null))changes.push({key,before:prior.attrs.get(key)??null,current:placed.attrs.get(key)??null});
+      const changes=bindingChanges(prior,placed);
       const repair=repairFor(bindingRepairs,placed.designator),repaired=changes.length>0&&verifiedRepair(changes,repair);
       if(changes.length&&!repaired)findings.push({kind:'existing-catalog-binding-changed',designator:placed.designator,id:placed.id,changes});
       rows.push({designator:placed.designator,id:placed.id,disposition:repaired?'verified-binding-repair':'existing',conform:changes.length===0||repaired,repair:repaired?repair:null});
       continue;
     }
     const donors=before.filter(p=>sameBinding(p,placed));
+    // A verified catalog variant can use the same footprint as its
+    // explicit template. Require an exhaustive binding delta as for edits.
+    const variant=repairFor(bindingRepairs,placed.designator);
+    const donor=before.find(p=>p.id===variant?.donorId);
+    if(!donors.length&&donor&&donor.attrs.get('Footprint')&&
+      donor.attrs.get('Footprint')===placed.attrs.get('Footprint')&&
+      ['Device','Symbol','Manufacturer Part','Supplier Part'].every(k=>placed.attrs.get(k))&&
+      placed.attrs.get('Device')!==donor.attrs.get('Device')&&
+      placed.attrs.get('Supplier Part')!==donor.attrs.get('Supplier Part')&&
+      verifiedRepair(bindingChanges(donor,placed),variant))donors.push(donor);
     if(!donors.length)findings.push({kind:'added-catalog-clone-unproven',designator:placed.designator,id:placed.id,donors:[]});
     rows.push({designator:placed.designator,id:placed.id,disposition:'added-clone',donor:donors[0]?.designator||null,conform:donors.length>0});
   }
   const candidateIds=new Set(candidate.map(p=>p.id));
-  for(const prior of before)if(!candidateIds.has(prior.id))findings.push({kind:'catalog-part-removed',designator:prior.designator,id:prior.id});
+  const removals=new Map((authorizedRemovals||[]).map(item=>[String(item?.id||''),item]));
+  for(const prior of before)if(!candidateIds.has(prior.id)){
+    const authorization=removals.get(prior.id);
+    if(!authorization||authorization.designator!==prior.designator||!String(authorization.reason||'').trim())
+      findings.push({kind:'catalog-part-removed',designator:prior.designator,id:prior.id});
+    else rows.push({designator:prior.designator,id:prior.id,disposition:'authorized-removal',conform:true,reason:authorization.reason});
+  }
   return{pass:findings.length===0,findings,rows,detail:{before:before.length,candidate:candidate.length,added:rows.filter(r=>r.disposition==='added-clone').length}};
+}
+
+function bindingChanges(prior,placed){
+  const changes=[];
+  if(prior.partId!==placed.partId)changes.push({key:'partId',before:prior.partId,current:placed.partId});
+  for(const key of BINDING_KEYS)if((prior.attrs.get(key)??null)!==(placed.attrs.get(key)??null))changes.push({key,before:prior.attrs.get(key)??null,current:placed.attrs.get(key)??null});
+  return changes;
 }

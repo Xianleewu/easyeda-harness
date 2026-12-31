@@ -2,7 +2,8 @@ import {fullNetlist} from './editor_checks.mjs';
 // 裁判 harness:取证(桥)→ 打分(纯)→ 证据化报告。零特定电路内容(报告只含匿名规则+证据路径)。
 import { scoreAll } from './commercial_rubric.mjs';
 import { judgeTokens } from './token_conformance.mjs';
-import { readCompleteGeometry, captureRegion, regionFromParts } from './bridge_windows.mjs';
+import { readCompleteGeometry, captureRegion } from './bridge_windows.mjs';
+import { captureAfterConvergence } from './visual_matrix.mjs';
 import { executeCode } from './bridge_client.mjs';
 import { evaluateDrcEvidence, parseDrcDiagnosticRows, attributeDrcRows, currentPageDrcMagnitude, deriveCurrentPageDrc } from './drc_result.mjs';
 import { buildRegionEvidence } from './region_evidence.mjs';
@@ -10,6 +11,7 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { passiveKind } from './passive_footprint_audit.mjs';
+import {readAcrossReconnect} from './reload_binding.mjs';
 
 export function judgeBoard(model, { drc, shots = [] } = {}) {
 	const s = scoreAll(model, { drc });
@@ -20,6 +22,10 @@ export function judgeBoard(model, { drc, shots = [] } = {}) {
 export function judgeBoardTokens(model, { drc, shots = [], nets, ...tokenEvidence } = {}) {
 	const j = judgeTokens(model, { drc, nets, ...tokenEvidence });
 	return { ...j, shots };
+}
+
+export function hasStableFittedParts(model) {
+	return (model?.components || []).some(component => /^[A-Za-z]+\d+[A-Za-z]*$/.test(String(component?.designator || '').trim()));
 }
 
 /* 权威网表 → {designator:{pin:net}}(给 T-ADJACENCY;读真值,API 可达,绝不臆测)。 */
@@ -101,6 +107,10 @@ async function readLiveFootprintEvidence(profiles,{windowId,timeoutMs,outDir}){
 	if(!requests.length)return [];
 	const code=buildLiveFootprintReadCode(requests);
 	const rows=(await executeCode(code,{windowId,timeoutMs})).result;
+	return extractFootprintEvidence(requests,rows,outDir);
+}
+
+export function extractFootprintEvidence(requests,rows,outDir){
 	if(!Array.isArray(rows))return requests.map(r=>({...r,verified:false,error:'footprint-query-invalid'}));
 	const dir=path.join(outDir,'live-footprints');mkdirSync(dir,{recursive:true});
 	return rows.map(row=>{
@@ -123,11 +133,23 @@ export function judgeSnapshot(snapshotPath, { drc } = {}) {
 	return judgeBoard(model, { drc, shots: [] });
 }
 
-export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 120000,
-	moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, adjacency,
-	sheetBounds, titleBlockKeepout, pageClearance, captureCanvas = true, verifiedDrc = null } = {}) {
+export function proposedFootprintRequests(uuids){
+	if(!Array.isArray(uuids)||uuids.some(u=>typeof u!=='string'||!/^([a-f0-9]{16}|[a-f0-9]{32})$/i.test(u)))
+		throw Error('Expected proposed project footprint UUIDs only');
+	return [...new Set(uuids)].map(footprintUuid=>({footprintUuid}));
+}
+
+export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 120000, proposedFootprints=[],
+	moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, functionalTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, adjacency,
+	sheetBounds, titleBlockKeepout, pageClearance, captureCanvas = true, verifiedDrc = null, readBinding = null,
+	sourcePass = true, documentUuid = '' } = {}) {
 	/* Canonical reader merges source NET labels and fails closed if label coverage is unknown. */
 	const model = await readCompleteGeometry({ windowId, timeoutMs });
+	// Preserve the complete read-only snapshot before any evidence constructor can
+	// fail, so an invalid region manifest still yields an actionable object queue.
+	mkdirSync(outDir, { recursive: true });
+	const geometryArtifact = `${outDir}/complete_geometry.json`;
+	writeFileSync(geometryArtifact, JSON.stringify(model, null, 2), 'utf8');
 	/* 权威网表(T-ADJACENCY)+ 标题栏真 bbox(器件/标签压标题栏)→ live judge 与 model judge 同等完整,不留瞎区 */
 	const netlist = await readNetlist({ windowId, timeoutMs });
 	const nets = netlist?.nets || null;
@@ -136,14 +158,19 @@ export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 12
 		footprintUuid:String((component.attrs||[]).find(a=>a.key==='Footprint')?.value||''),
 		libraryUuid:String(passiveProfileByRef.get(String(component.designator||''))?.libraryUuid||''),
 	}));
-	const liveFootprintSources=await readLiveFootprintEvidence([...(connectorFootprintProfiles||[]),...passiveFootprintRequests],{windowId,timeoutMs,outDir});
+	const liveFootprintSources=await readLiveFootprintEvidence([...proposedFootprintRequests(proposedFootprints),...(connectorFootprintProfiles||[]),...passiveFootprintRequests],{windowId,timeoutMs,outDir});
 	const measuredFootprintProfiles=applyLiveFootprintEvidence(connectorFootprintProfiles,liveFootprintSources);
 	const tb = titleBlockBBox(model.components || []);
 	if (tb) model._titleBlock = tb;
 	// Measure boxes from this exact live geometry. The runtime manifest declares
 	// membership and relationships; stale hand-entered boxes cannot pass spacing.
-	const materialize = regions => !regions ? regions : buildRegionEvidence(model,regions,{padding:10,requireComplete:false});
-	const measuredModules=materialize(moduleRegions), measuredCells=materialize(cellRegions);
+	const hasFittedParts=hasStableFittedParts(model);
+	// A deliberately empty page, or a catalog-seed staging page whose devices
+	// still have placeholder designators, is a valid guarded intermediate state.
+	// Defer region evidence until stable fitted references exist.
+	const materialize = regions => !regions ? regions : buildRegionEvidence(model,regions,{padding:10,requireComplete:false,allowMissingMembers:true});
+	const measuredModules=hasFittedParts?materialize(moduleRegions):[];
+	const measuredCells=hasFittedParts?materialize(cellRegions):[];
 	// A workflow that already awaited native DRC may pass that exact verified
 	// evidence. This avoids rerunning the expensive native check in the same batch.
 	const drc = verifiedDrc ? normalizeVerifiedDrc(verifiedDrc) : await runDrc({ windowId, timeoutMs });
@@ -151,7 +178,6 @@ export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 12
 	const componentNames=(model.components||[]).map(c=>c.name).filter(Boolean);
 	drc.diagnosticRows=attributeDrcRows(parseDrcDiagnosticRows(drc.diagnosticText),{designators,componentNames});
 	drc.currentPageMagnitude=currentPageDrcMagnitude(drc.diagnosticRows);
-	mkdirSync(outDir, { recursive: true });
 	const netlistArtifact = netlist ? `${outDir}/authoritative-netlist.json` : null;
 	if (netlistArtifact) writeFileSync(netlistArtifact, netlist.rawText, 'utf8');
 	const scopedDrc=deriveCurrentPageDrc(drc.evidence,drc.diagnosticRows);
@@ -160,18 +186,21 @@ export async function runLiveJudge({ windowId = '', outDir = '.', timeoutMs = 12
 		drc.rawCounts={error:drc.error,warning:drc.warn,info:drc.info};
 		drc.error=scopedDrc.counts.error; drc.warn=scopedDrc.counts.warning; drc.info=scopedDrc.counts.info;
 	}
-	const shots = [];
-	const region = captureCanvas ? regionFromParts(model.components || []) : null;
-	if (region) {
-		const out = `${outDir}/judge_region.png`;
-		try { await captureRegion({ windowId, region, outFile: out, timeoutMs }); shots.push(out); } catch { /* 截图失败不伪装,留空证据 */ }
-	}
-	const report = judgeBoardTokens(model, { drc, shots, nets, moduleRegions:measuredModules, cellRegions:measuredCells,
-		placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles:measuredFootprintProfiles, connectorTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, passiveFootprintSources:liveFootprintSources, adjacency, sheetBounds, titleBlockKeepout, pageClearance,
-		requirePageEvidence: true, requireConnectorSemanticEvidence: true, requireConnectorTopologyEvidence:true, requireLiveFootprintEvidence:true, requireHighSpeedEvidence: true, requirePassiveEvidence:true, requireNetlistEvidence:true, requireRegionEvidence:true });
-	const geometryArtifact = `${outDir}/complete_geometry.json`;
-	writeFileSync(geometryArtifact, JSON.stringify(model, null, 2), 'utf8');
-	const liveReport = { ...report, drc, regionEvidence:{moduleRegions:measuredModules,cellRegions:measuredCells}, footprintEvidence:liveFootprintSources.map(({base64,...item})=>item), geometryArtifact, netlistArtifact,
+	const report = judgeBoardTokens(model, { drc, shots:[], nets, moduleRegions:measuredModules, cellRegions:measuredCells,
+		placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles:measuredFootprintProfiles, connectorTopologyProfiles, functionalTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, passiveFootprintSources:liveFootprintSources, adjacency, sheetBounds, titleBlockKeepout, pageClearance,
+		requirePageEvidence: true, requireConnectorSemanticEvidence: true, requireConnectorTopologyEvidence:true, requireFunctionalEvidence:true, requireLiveFootprintEvidence:true, requireHighSpeedEvidence: true, requirePassiveEvidence:true, requireNetlistEvidence:true, requireRegionEvidence:hasFittedParts });
+	let visualMatrix = null;
+	let captureWindowId=windowId;
+	if (captureCanvas) visualMatrix=await captureAfterConvergence({report,sourcePass,sheetBounds,
+		cellRegions:measuredCells,fitted:hasFittedParts?1:0,outDir,
+		capture:async options=>{
+			const read=id=>captureRegion({...options,windowId:id,timeoutMs,documentUuid,prepareViewport:true});
+			if(!readBinding)return read(captureWindowId);
+			const bound=await readAcrossReconnect({windowId:captureWindowId,...readBinding,read});
+			captureWindowId=bound.windowId;return bound.value;
+		}});
+	const shots=(visualMatrix?.images || []).map(image=>image.path);
+	const liveReport = { ...report, shots, visualMatrix, drc, regionEvidence:{moduleRegions:measuredModules,cellRegions:measuredCells}, footprintEvidence:liveFootprintSources.map(({base64,...item})=>item), geometryArtifact, netlistArtifact,
 		captureMode:captureCanvas?'final-canvas':'deterministic-only',capturedAt: new Date().toISOString() };
 	writeFileSync(`${outDir}/judge_report.json`, JSON.stringify(liveReport, null, 2), 'utf8');
 	return liveReport;

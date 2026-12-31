@@ -339,9 +339,16 @@ export function icFanout(snapComp, pinNet, icx, icy) {
 		const visible = key === 'Designator' || (src && (src.valueVisible || src.keyVisible));
 		if (!visible) continue;
 		const value = src ? src.value : (key === 'Designator' ? snapComp.designator : '');
-		const w = labelLen(value || snapComp.designator), h = LABEL_H;
+		// The snapshot's measured annotation boxes are authoritative. LABEL_H is
+		// the net-label font size, not necessarily the component annotation size;
+		// using it here made the twin recover taller rows that overlapped.
+		const box = src?.bbox;
+		const w = box ? box.maxX - box.minX : labelLen(value || snapComp.designator);
+		const h = box ? box.maxY - box.minY : LABEL_H;
+		const relX = box && Number.isFinite(src.x) ? box.minX - src.x : 0;
+		const relY = box && Number.isFinite(src.y) ? box.minY - src.y : 0;
 		const ay = stackY - h, ax = bcx - w / 2;
-		icAttrs.push({ key, value: value || snapComp.designator, valueVisible: true, keyVisible: false, x: ax, y: ay });
+		icAttrs.push({ key, value: value || snapComp.designator, valueVisible: true, keyVisible: false, x: ax-relX, y: ay-relY });
 		grow(ax, ay); grow(ax + w, ay + h);
 		stackY = ay - ROW_GAP;
 	}
@@ -631,6 +638,7 @@ const PWR_STUB = 22;     /* 电容脚 → 电源/地符号 长桩:把符号推�
  * wire 连通分量 → 直连 T-ADJACENCY);电容地脚→正下方地符号(单段直线);标注竖叠外侧让开电源符号。无 spine/jog(治"强行拐弯")。 */
 const DECAP_FIRST = 30;    /* rail 节点 → 第一个电容 的横向外移量(收紧,去耦更贴 IC) */
 const DECAP_DX = 60;       /* 并排相邻电容横向间距(收紧回密;> 电容体 + 外侧标注列宽,避免邻容标注互压) */
+const DECAP_POWER_ESCAPE = 10; /* 电源脚先沿器件外向轴逃逸，再接水平电源轨。 */
 const DECAP_GND_STUB = 25; /* 电容地脚 → 正下方地符号；留出可见地网名高度，避免名称压到电容体/标注 */
 const PULL_STUB = 20;      /* 上拉信号脚 → 横桩节点 的竖直短桩(把件体抬到横桩之上,避盖桩 NOTHRU) */
 const PULL_REACH = 110;    /* 上拉 cap 节点离同网 IC 脚的最大距(超出=注定 too-far,退 bank 不硬贴) */
@@ -874,7 +882,7 @@ function icWithPassives(ic, owned, nets) {
 }
 
 /* 放一个竖向去耦电容【贴脚直连版】(T-WIRE-DIRECT,照 RK3576 直放直连):
- *   电源脚落 (powX, powY)(= 横向电源轨上,调用方用单段直线接到 IC 电源轨)、地脚在【正下方】、地符号在地脚正下(单段直线)
+ *   电源脚先沿外向轴逃逸到 (powX,powY) 的横向电源轨、地脚在【正下方】、地符号在地脚正下(单段直线)
  *   → IC脚→cap、cap→地符号 都最少段、对齐成直线;标注在【外侧 sgn 方向】竖叠(同侧 → T-ANNOT-PLACE ✓,让开电源符号)。
  * 返回 { component, wires, netflags, powerPin:[powX,powY], bbox }。 */
 function placeDecapStraight(cap, nets, powX, powY, sgn) {
@@ -897,12 +905,15 @@ function placeDecapStraight(cap, nets, powX, powY, sgn) {
 		}
 		if (!prep) { prep = prepComponent(cap, 90); const lp = prep.localPins; pPow = lp[0].y >= lp[1].y ? lp[0] : lp[1]; pGnd = pPow === lp[0] ? lp[1] : lp[0]; }
 	}
-	const ox = powX - pPow.x, oy = powY - pPow.y;                 /* 电源脚精确落 (powX,powY) */
+	const powerPinY = powY - DECAP_POWER_ESCAPE;
+	const ox = powX - pPow.x, oy = powerPinY - pPow.y;
 	const gndX = ox + pGnd.x, gndY = oy + pGnd.y;                 /* 地脚(正下方,gndX≈powX) */
 	const body = prep.body;
 	const wires = [], netflags = [];
 	const bbox = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
 	const grow = b => { if (!b) return; bbox.minX = Math.min(bbox.minX, b.minX); bbox.minY = Math.min(bbox.minY, b.minY); bbox.maxX = Math.max(bbox.maxX, b.maxX); bbox.maxY = Math.max(bbox.maxY, b.maxY); };
+	/* 电源脚的首段必须沿引脚外向轴，水平母线只在逃逸端形成 T 点。 */
+	wires.push({ line: [powX, powerPinY, powX, powY], net: m[pPow.num] });
 	/* 地脚 → 地符号(正下方,单段直线) */
 	const gSymY = r5(gndY - DECAP_GND_STUB);
 	wires.push({ line: [gndX, gndY, gndX, gSymY], net: m[pGnd.num] });

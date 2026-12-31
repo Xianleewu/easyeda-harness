@@ -47,3 +47,42 @@ test('replaceWireLabelsWithClonedFlags absorbs secondary wire roots instead of r
   const copied=p.add.find(r=>r.head.type==='LINE');assert.equal(copied.atom.lineGroup,'2222222222222222');
   assert.deepEqual([copied.atom.startX,copied.atom.startY,copied.atom.endX,copied.atom.endY],[15,-40,35,-40]);
 });
+
+import {extendShuntBank} from './source_cells.mjs';
+test('parallel shunt insertion preserves rail groups, hidden bindings, end flags and branch pitch',()=>{
+ const records=[],model={components:[],netflags:[]};
+ function item(type,id,atom){records.push(rec(type,id,atom,records.length+1));}
+ for(const [id,x] of [['a',15],['b',35]]){
+  item('COMPONENT',id,{x,y:0});
+  model.components.push({id,x,y:0,designator:id,pins:[1,-1].map(num=>({num,x,y:num*5}))});
+ }
+ for(const key of ['Unique ID','Symbol','Device','Footprint','Designator']){
+  item('ATTR',key,{key,parentId:'a',value:key==='Designator'?'a':key,x:17});
+ }
+ for(const sign of [1,-1]){
+  const g='rail'+sign,id='flag'+sign,y=sign*20;
+  model.netflags.push({id,x:35,y});
+  item('COMPONENT',id,{x:35,y:-y});item('WIRE',g,{});
+  for(const [role,startX,endX,startY,endY]of [['leg',35,35,5,10],['rail',15,35,10,10],['tail',35,35,10,20]])
+   item('LINE',role+g,{lineGroup:g,startX,endX,startY:-startY*sign,endY:-endY*sign});
+ }
+ const spec={model,template:'a',end:'b',ref:'c'};
+ const before=structuredClone(records);
+ const {edit,add}=extendShuntBank(records,spec);
+ assert.deepEqual(records,before);
+ assert.equal(add[0].atom.x,35);
+ assert.equal(edit.get('b').x,55);
+ assert.equal(add.find(r=>r.atom.key==='Designator').atom.value,'c');
+ assert.equal(add.find(r=>r.atom.key==='Footprint').atom.value,'Footprint');
+ assert.notEqual(add.find(r=>r.atom.key==='Unique ID').atom.value,'Unique ID');
+ for(const sign of [1,-1]){
+  assert.equal(edit.get('flag'+sign).x,55);
+  assert.equal(edit.get('tailrail'+sign).startX,55);
+  const lines=add.filter(r=>r.atom.lineGroup==='rail'+sign);
+  assert.deepEqual(lines.map(r=>[r.atom.startX,r.atom.endX]),[[55,55],[35,55]]);
+ }
+ assert.throws(()=>extendShuntBank(records,{...spec,ref:'a'}),/duplicate/);
+ assert.throws(()=>extendShuntBank(records.slice(0,-1),spec),/flag lead/);
+ model.components[1].pins[0].x++;
+ assert.throws(()=>extendShuntBank(records,spec),/matching rows/);
+});

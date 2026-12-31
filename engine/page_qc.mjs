@@ -94,9 +94,9 @@ export function pageQC(model, { sheetBounds, titleBlock, clearance = 10, moduleR
 	const check = (id, b) => {
 		if (!b) { findings.push({ rule: 'DR19', kind: 'missing-object-bounds', id }); return; }
 		if (b.minX < usable.minX || b.maxX > usable.maxX || b.minY < usable.minY || b.maxY > usable.maxY)
-			findings.push({ rule: 'DR19', kind: 'outside-sheet', id });
+			findings.push({ rule: 'DR19', kind: 'outside-sheet', id, bbox:b, usable });
 		if (b.maxX >= keepout.minX && b.minX <= keepout.maxX && b.maxY >= keepout.minY && b.minY <= keepout.maxY)
-			findings.push({ rule: 'DR19', kind: 'title-block-intrusion', id });
+			findings.push({ rule: 'DR19', kind: 'title-block-intrusion', id, bbox:b, keepout });
 	};
 	for (const c of model.components || []) {
 		check(c.designator || c.id, c.bbox);

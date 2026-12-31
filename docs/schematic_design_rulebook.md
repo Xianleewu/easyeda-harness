@@ -49,7 +49,9 @@ as the **review grammar** for judging any existing schematic.
 7. **Classify connector mounting metal (DR24).** Verify symbol pin numbers against
    footprint pads before joining conductive shield or mounting tabs to the chosen
    ground domain. Same-side mechanical pins use short orthogonal taps into one
-   shared bus and exactly one ground symbol; a vertical side group ends in one
+   shared bus and exactly one ground symbol. Opposite symbol sides use separate
+   local ground endpoints; never wrap a shared bus around the symbol to save a
+   ground glyph. A vertical side group ends in one
    visually downward ground symbol below the group. In live EasyEDA geometry this
    means the flag Y is smaller than every pin Y and Ground rotation is `0`.
    Never draw a comb of repeated per-pin
@@ -158,6 +160,31 @@ as the **review grammar** for judging any existing schematic.
    stacks beside the served pin rows — never scattered islands.
 5. **Conventional orientation.** Pull-ups above the controlled node, pull-downs
    below it, when symbol orientation allows.
+   Infer bias from the pin-to-net topology before testing orientation. A
+   horizontal resistor on a proven bias branch is not a series-resistor
+   exception. `T-ADJACENCY` reports the resistor, both numbered terminals,
+   controlled net and served terminals when this convention is violated.
+   Numeric connector pins inherit mechanical mounting/shield roles from the
+   declared interface profile. Audit their complete connected return graph,
+   including a pair on opposite symbol sides. Each side has its own local
+   ground endpoint; same-side multiple pins share only their local bus. A
+   top/bottom terminal escapes outward to a nearby ground glyph without
+   wrapping around the other side. A vertical left/right group terminates
+   downward below its terminals. A same-side group of size one is not an
+   exemption from checking the complete return graph.
+   Local supply-to-return decoupling uses a vertical branch with supply above
+   return. `T-ADJACENCY` identifies horizontal shunts by numbered rail roles;
+   constructors rebuild the entire owner supply bank and reserve the visible
+   signal-label corridor before positioning the decoupling column.
+   A two-pin supply input places its numbered supply terminal above its return;
+   a grounded momentary input uses a short downward local ground branch. Reflect
+   the connector symbol without swapping numbered electrical identities, and
+   rebuild the complete series protection and rail endpoints in the same cell.
+   Moving only the ground endpoint across the existing supply branch is unsafe.
+   `T-ADJACENCY` identifies reversed supply inputs and side-facing switch returns
+   with the numbered pins, physical root, bound flag and full measured path.
+   The input-return constructor refuses shared external roots, ambiguous flags
+   and protection components outside the declared functional cell.
 6. **A functional cell has a documented anchor and four sides:** source/input,
    output/load, control, and local return/power-reference.
 7. **Reserve escape corridors.** Before routing, reserve at least one clear
@@ -165,6 +192,14 @@ as the **review grammar** for judging any existing schematic.
    (and around tactile switches and multi-pin symbols). If none exists, move the
    component before drawing any wire. Do not place RC or pull parts inside those
    corridors.
+   A physically connected local resonator belongs outside the service pin
+   column of its owner. Do not place its body across that column and wrap the
+   complementary signals beneath the owner. Reserve complete signal and case
+   return envelopes using measured label widths, flag geometry and neighboring
+   terminals. Move the owner with its support cell when the necessary corridor
+   cannot fit; preserve numbered nets and reject shared external roots. The
+   service-side detector reports both numbered paths and the offending body
+   edge, and the existing resonator constructor normalizes to this grammar.
 8. **Grid discipline.** Prefer the coarse placement grid. A finer placement is
    allowed only when it aligns two real pins for a direct local connection, and
    the exception is recorded in the prelayout report — never discovered after
@@ -190,6 +225,12 @@ as the **review grammar** for judging any existing schematic.
     size, orientation and inter-channel gap. Large residual page space stays at
     the page margin or between major flow bands instead of being inserted
     randomly inside one functional cell.
+    When support cells make the module envelope asymmetric, declare the fitted
+    main-function anchor for the reading row. Measure its actual body rather
+    than the union of support geometry. The anchor must belong to that module
+    and resolve uniquely in both candidate and live models; a missing or stale
+    anchor cannot be replaced with a passing envelope center. Local constructors
+    retain the same anchor when restoring the module reading row.
 13. **Measure whole-sheet balance.** Divide the actual usable sheet shape (after
     subtracting the information-block keepout) into a fixed grid. Record available
     area, occupied module-content area, density and normalized content weight for
@@ -213,6 +254,13 @@ as the **review grammar** for judging any existing schematic.
    pin escapes are short and readable. A short-stub-only schematic is not an
    acceptable final form — it can pass DRC while looking unlike real engineering
    work.
+   Do not extend an already connected local graph beyond its junction or elbow
+   solely to display a net name. Place the real wire Name attribute over the
+   existing horizontal segment; widen the complete bias/support corridor if its
+   measured text cannot fit. A standalone flag and a wire-owned name are different
+   objects: only the former requires a free electrical terminal. A vertical bus
+   may carry horizontal text beside an existing vertex, without an extra wire
+   leaf; use measured service geometry to choose its side.
 4. **One net, one connected graph.** A signal net must be a real connected wire
    graph (or a permitted connectivity object), not several disconnected wire
    objects that merely share a `net` property. A single connected wire graph

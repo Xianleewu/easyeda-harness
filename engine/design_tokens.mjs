@@ -18,6 +18,7 @@ export const TOKENS = [
 	{ id: 'T-CELL-SPACING', category: '模块', desc: '模块内部功能子区块按关系留白，非直接关系不得拥挤', value: { minGap: 40, unrelatedGap: 60, minInnerPadding: 8 }, source: 'DR26/用户规则 2026-09-14', evidence: 'geom', tier: 2 },
 	{ id: 'T-CONN-MOUNT', category: '电气', desc: '连接器屏蔽/固定焊盘逐脚接入声明地或有显式隔离例外', value: { requireGround: true }, source: 'DR24/用户规则 2026-09-14', evidence: 'geom', tier: 2 },
 	{ id: 'T-PIN-SEMANTICS', category: '电气', desc: '每个连接器逐针核对符号针名、权威网表、接口定义及跨引脚拓扑关系', value: { coveragePct: 100 }, source: 'DR28/商业连接器审计', evidence: 'netlist', tier: 2 },
+	{ id: 'T-FUNCTIONAL', category: '电气', desc: '数据手册声明的功能单元逐件逐脚核对器件、状态、属性及网络拓扑', value: { coveragePct: 100 }, source: 'DR38/用户规则 2026-10-10', evidence: 'netlist', tier: 2 },
 	{ id: 'T-HIGHSPEED', category: '高速', desc: '差分网络逐对声明协议、阻抗、偏斜和两端针脚，且覆盖权威网表中的全部差分对', value: { coveragePct: 100 }, source: 'DR29/高速接口审计', evidence: 'netlist', tier: 2 },
 	{ id: 'T-PASSIVE', category: '物料', desc: '每个装配 R/C 逐项核验电气应力，并从当前绑定库对象证明真实焊盘尺寸及顶层丝印符合封装策略', value: { coveragePct: 100 }, source: 'DR25/用户规则 2026-09-14', evidence: 'footprint', tier: 2 },
 	{ id: 'T-ANNOT-PLACE',category: '标注', desc: '标号+阻值在件外、同侧、错开堆叠', value: { outsidePct: 100, sameSideMinPct: 70 }, source: '商用实测/CR-10', evidence: 'geom', tier: 2 },
@@ -26,7 +27,7 @@ export const TOKENS = [
 	{ id: 'T-ORPHAN', category: '模块', desc: '每个装配器件恰好归属一个模块和一个功能子区', value: { coveragePct: 100 }, source: 'DR21/26+用户规则 2026-09-15', evidence: 'geom', tier: 2 },
 	{ id: 'T-LABEL-ALIGN', category: '标签', desc: '左/右扇出标签锚点=外缘下角、文字朝电路展开、坐短桩上方；左LEFT_BOTTOM、右RIGHT_BOTTOM、同侧外缘共列且行距可读', value: { xTol: 5, minPitch: 10 }, source: 'DR10/11/12/13/16+用户裁定 2026-09-15', evidence: 'geom', tier: 2 },
 	{ id: 'T-FLAG-ALIGN', category: '符号', desc: '同一器件同侧的电源、地及网络端点符号共用视觉基线', value: { axisTolerance: 5 }, source: 'DR27/用户规则 2026-09-14', evidence: 'geom', tier: 2 },
-	{ id: 'T-FLAG-ORIENT', category: '符号', desc: '电源/地符号朝向正确:去耦电容电源符号朝外(渲染向上/朝电源轨)、地符号朝下,不得反', value: { xTol: 10, yRange: 70 }, source: 'DR/商用实测', evidence: 'geom', tier: 2 },
+	{ id: 'T-FLAG-ORIENT', category: '符号', desc: '电源/地符号朝向正确，供电名称贴近所属字形并保持外向可读', value: { xTol: 10, yRange: 70, maxNameGap: 10, nameGap: 5 }, source: 'DR32/用户供电文字纠正；字形至文字最多一粗栅格，构造间隙一细栅格', evidence: 'geom', tier: 2 },
 	{ id: 'T-ADJACENCY', category: '摆放', desc: '无源件贴它服务的器件脚:距离≤角色阈值且【直连线】(同一wire连通分量),非仅net标签远连；live 审计缺权威网表即失败', value: { decap: 200, bulkCap: 300, pull: 110, interfaceTermination: 140 }, source: '商用参考板实测(去耦中位175/上拉中位68)+按器件角色分级', evidence: 'geom', tier: 2 },
 	{ id: 'T-VISUAL',     category: '整体', desc: '整页视觉达商用残余 gestalt(几何量不到的整体专业度)', value: { ref: 'commercial' }, source: '商用实测+DR', evidence: 'vision', tier: 3 },
 ];

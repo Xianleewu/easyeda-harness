@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { visualMatrixProblems } from './visual_matrix.mjs';
 
 function asObject(value, label) {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must be a JSON object`);
@@ -44,6 +45,7 @@ function evidenceProblems(report, { requireCanvas = true } = {}) {
 	if (report?.coverage?.complete !== true) problems.push('token coverage is incomplete');
 	if (report?.drc?.evidence?.verified !== true) problems.push('native DRC evidence is not fresh and verified');
 	if (requireCanvas && (!Array.isArray(report?.shots) || report.shots.length === 0)) problems.push('fresh canvas evidence is missing');
+	if (requireCanvas && report?.captureMode === 'final-canvas') problems.push(...visualMatrixProblems(report));
 	if (!report?.tier1 || !Array.isArray(report?.tier2)) problems.push('token report is incomplete');
 	return problems;
 }
@@ -52,14 +54,16 @@ function evidenceProblems(report, { requireCanvas = true } = {}) {
 // red page, but it cannot create or enlarge any token deviation and must make
 // strict measurable progress. This lets the workflow converge without calling
 // an intermediate red page commercially accepted.
-export function evaluateDeliveryGate(after, { before = null, repair = false } = {}) {
+export function evaluateDeliveryGate(after, { before = null, repair = false, requireVisualReview = false } = {}) {
 	// Repair batches are governed entirely by deterministic source/netlist/bbox,
 	// token and DRC evidence. Canvas capture is reserved for final acceptance.
 	const problems = evidenceProblems(after, { requireCanvas: !repair });
+	const visualAccepted=after?.tier3?.length===1 && after.tier3[0]?.token==='T-VISUAL' && after.tier3[0]?.conform===true;
+	if(requireVisualReview && !visualAccepted)problems.push('commercial visual review is pending or failed');
 	if (problems.length) return { pass: false, accepted: false, problems };
 	if (!repair) {
 		if (after.conform !== true) problems.push(`commercial token gate has ${after.deviationCount ?? '?'} deviations`);
-		return { pass: problems.length === 0, accepted: problems.length === 0, problems };
+		return { pass: problems.length === 0, accepted: problems.length === 0 && visualAccepted, problems };
 	}
 	const beforeProblems = evidenceProblems(before, { requireCanvas: false });
 	if (beforeProblems.length) return { pass: false, accepted: false, problems: beforeProblems.map(x => `baseline ${x}`) };
@@ -81,9 +85,24 @@ export function evaluateDeliveryGate(after, { before = null, repair = false } = 
 		if (!Number.isFinite(oldCurrentDrc) || !Number.isFinite(newCurrentDrc) || newCurrentDrc >= oldCurrentDrc)
 			problems.push(`repair made no strict progress (${oldTotal} -> ${newTotal})`);
 	}
-	return { pass: problems.length === 0, accepted: problems.length === 0 && after.conform === true,
+	// A deterministic repair may become green without having captured any
+	// canvas. That is persisted progress, not final visual acceptance.
+	return { pass: problems.length === 0, accepted: problems.length === 0 && visualAccepted && after.conform === true &&
+		evidenceProblems(after,{requireCanvas:true}).length===0,
 		problems, beforeDeviationCount: oldTotal, afterDeviationCount: newTotal,
 		beforeCurrentPageDrc:before?.drc?.currentPageMagnitude,afterCurrentPageDrc:after?.drc?.currentPageMagnitude };
+}
+
+// Source-only audits cannot decide delivery status. Derive the top-level
+// workflow status from the same complete live gate that controls its exit code.
+export function summarizeWorkflowAudit({ sourceAudit, live, finalAudit = false } = {}) {
+	const geometryPass = live?.coverage?.complete === true && Array.isArray(live?.tier2) &&
+		live.tier2.every(result => result.conform === true);
+	const deterministicPass = sourceAudit?.sourcePass === true && geometryPass && live?.tier1?.conform === true;
+	const deliveryGate = finalAudit ? evaluateDeliveryGate(live,{requireVisualReview:true}) : null;
+	const pass = finalAudit ? sourceAudit?.sourcePass === true && deliveryGate.pass : deterministicPass;
+	return { geometryPass, deterministicPass, deliveryGate, pass,
+		deliveryVerified: finalAudit && pass && deliveryGate.accepted === true };
 }
 
 // A native EasyEDA DRC invocation returns project-wide totals.  A retained

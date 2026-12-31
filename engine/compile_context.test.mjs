@@ -37,3 +37,12 @@ test('compile context fails closed when its selected report belongs to another d
 	writeFileSync(files.report,JSON.stringify({document:{uuid:'other'},componentTypes:{},live:{geometryArtifact:'g',netlistArtifact:'n'}}));
 	assert.throws(()=>loadCompileContext({artifactDir:dir,repo}),/different document/);
 });
+
+test('compile context preserves a missing fatal-DRC netlist for the guarded initial-build preflight',()=>{
+	const {dir,files}=fixture();
+	writeFileSync(files.report,JSON.stringify({document:{uuid:'doc'},componentTypes:{part:'part'},
+		live:{geometryArtifact:'/outside/geometry.json',netlistArtifact:null}}));
+	const loaded=loadCompileContext({artifactDir:dir,repo});
+	assert.equal(loaded.baselineReport.geometryArtifact,'/outside/geometry.json');
+	assert.equal(loaded.baselineReport.netlistArtifact,null);
+});

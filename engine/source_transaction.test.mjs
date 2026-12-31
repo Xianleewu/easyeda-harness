@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compileSourcePlan, readRecords, checkSourceIdentity, verifyPersistedSource, planRollbackResidueCleanup, auditRepairScope, stableSourceContent } from './source_transaction.mjs';
+import { compileSourcePlan, readRecords, checkSourceIdentity, verifyPersistedSource, planRollbackResidueCleanup, auditRepairScope, stableSourceContent, planSourceReplacement } from './source_transaction.mjs';
 const line = (type, id, atom) => JSON.stringify({type, ...(id ? {id} : {})}) + '||' + JSON.stringify(atom);
 const header = line('DOCHEAD', null, {docType:'SCH_PAGE',uuid:'test-document',version:1});
+test('text import can omit false strikeout without losing true or changing the caption',()=>{
+  const page=atom=>[header,line('TEXT','caption',{value:'Title',...atom})].join('|\n')+'|';
+  const check=atom=>verifyPersistedSource(page({strikeout:false}),page(atom),'test-document').pass;
+  assert.equal(check({}),true);
+  assert.equal(check({strikeout:true}),false);
+  assert.equal(check({value:'Other'}),false);
+});
 const source = [header,
   line('COMPONENT','part',{x:10,y:20}),
   line('ATTR','binding',{parentId:'part',key:'Footprint',value:'original-binding'}),
@@ -17,6 +24,12 @@ test('source plans remove wire descendants and reject edits of removed children'
   assert.equal(result.source.endsWith('|'), false);
   assert.throws(() => compileSourcePlan(source, {drop:new Set(['wire']),edit:new Map([['label',{}]])}), /removed/);
 });
+test('complete candidate source compiles to an exact transactional replacement plan',()=>{
+  const candidate=[header,line('COMPONENT','part',{x:30,y:40}),line('ATTR','binding',{parentId:'part',key:'Footprint',value:'original-binding'}),line('WIRE','new-wire',{})].join('|\n');
+  const plan=planSourceReplacement(readRecords(source),candidate);
+  const compiled=compileSourcePlan(source,plan);
+  assert.deepEqual(readRecords(compiled.source).map(r=>({head:r.head,atom:r.atom})),readRecords(candidate).map(r=>({head:r.head,atom:r.atom})));
+});
 test('source plans reject missing targets, duplicate IDs, orphan additions and malformed lines', () => {
   assert.throws(() => compileSourcePlan(source, {edit:new Map([['absent',{}]])}), /Unknown/);
   assert.throws(() => compileSourcePlan(source, {add:[{head:{type:'WIRE',id:'wire'},atom:{}}]}), /new primitive/);
@@ -24,6 +37,14 @@ test('source plans reject missing targets, duplicate IDs, orphan additions and m
   assert.throws(() => readRecords(source+'\ncorrupt'), /Malformed/);
   assert.throws(() => readRecords(source+'\n'+line('WIRE','wire',{})), /Duplicate/);
 });
+test('source compilation rejects creating or hiding nonempty NET attributes before any live write',()=>{
+  const hidden={parentId:'wire',key:'NET',value:'signal',valueVisible:false};
+  assert.throws(()=>compileSourcePlan(source,{drop:new Set(['label']),add:[{head:{type:'ATTR',id:'new-label'},atom:hidden}]}),/Hidden NET/);
+  assert.throws(()=>compileSourcePlan(source,{edit:new Map([['label',hidden]])}),/Hidden NET/);
+  assert.doesNotThrow(()=>compileSourcePlan(source,{edit:new Map([['label',{...hidden,value:'',valueVisible:false}]])}));
+  assert.doesNotThrow(()=>compileSourcePlan(source,{edit:new Map([['label',{...hidden,valueVisible:true}]])}));
+});
+
 test('ordinary source plans cannot move or edit the sheet/title block', () => {
   const types={part:'sheet'};
   assert.throws(()=>compileSourcePlan(source,{edit:new Map([['part',{x:0,y:0}]])},{componentTypes:types}),/write-protected/);
@@ -127,4 +148,22 @@ test('rollback residue cleanup accepts only hidden importer-added 3D cache attri
   assert.equal(planRollbackResidueCleanup(source,visible,'test-document').pass,false);
   const electrical=source+'|\n'+line('ATTR','extra-binding',{parentId:'part',key:'Device',value:'other'});
   assert.equal(planRollbackResidueCleanup(source,electrical,'test-document').pass,false);
+});
+test('only a resistance with a resistor designator tolerates omitted inactive switch state',()=>{
+ const raw=[header,line('COMPONENT','a',{attrs:{isSwitchClose:false}}),line('ATTR','ref',{key:'Designator',value:'R1',parentId:'a'}),line('ATTR','val',{key:'Value',value:'1kΩ',parentId:'a'})].join('|\n');
+ const check=s=>verifyPersistedSource(s,s.replace('"isSwitchClose":false',''),'test-document').pass;
+ assert.equal(check(raw),true);
+ assert.equal(check(raw.replace('R1','SW1')),false);
+ assert.equal(check(raw.replace('1kΩ','switch')),false);
+ assert.equal(verifyPersistedSource(raw,raw.replace('false','true'),'test-document').pass,false);
+});
+
+test('empty hidden binding on reload resolves only from the unchanged matching parent',()=>{
+  const uuid='123456789abcdeff';
+  const page=(value,cache=uuid,visible=false)=>[header,line('COMPONENT','a',{attrs:{DeviceName:JSON.stringify({uuid:cache,name:'entry'})}}),
+    line('ATTR','b',{key:'Device',parentId:'a',value,valueVisible:visible})].join('|\n')+'|';
+  assert.equal(verifyPersistedSource(page(uuid),page(''),'test-document').pass,true);
+  assert.equal(verifyPersistedSource(page(uuid),page('','023456789abcdeff'),'test-document').pass,false);
+  assert.equal(verifyPersistedSource(page('wrong'),page(''),'test-document').pass,false);
+  assert.equal(verifyPersistedSource(page(uuid,uuid,true),page('',uuid,true),'test-document').pass,false);
 });

@@ -159,3 +159,13 @@ npm run wf -- quick /absolute/path/fix.mjs
 
 Snapshot layout generation remains available through `npm run live:save`, `node bin/plexus.mjs layout`, and
 `node bin/plexus.mjs deliver`. Use the guarded workflow for incremental cleanup of an existing verified design.
+
+## Preview and acceptance
+
+- Preview a schematic candidate and repair queue offline with `node wf.mjs watch /private/transform.mjs`.
+- After deterministic checks pass, `node wf.mjs audit` captures the sheet and individual cells.
+  Inspect every image, complete the external [visual review](visual-review.md) record and
+  verify it with `node wf.mjs review /private/review.json`. Capture alone leaves review pending.
+- If a save reply is lost, verify persistence with `node wf.mjs readback /private/candidate.txt`
+  before any further edits. Never replay an uncertain write. See [PCB rules](pcb-design-rules.md)
+  for PCB plans, readback and acceptance.

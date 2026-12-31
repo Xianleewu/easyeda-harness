@@ -1,11 +1,100 @@
 // 几何严标检查器单测(RED 验证:无实现)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkOrtho, checkGrid, checkNoCross, checkNoThru, checkNoOverlap, checkTextOverlap, checkWireThruText, checkLabelCrowd, checkDensity, checkBodyClearance, checkPage, checkModuleSpacing, checkCellSpacing, checkConnectorMountingPins, checkConnectorPinSemantics, checkHighSpeedIntent, checkPassiveFootprints, checkAnnotPlace, checkAnnotSide, checkAnnotFull, checkRegionCoverage, checkDrc, judgeTokens, auditTokenCoverage, checkLabelAlign, checkFlagAlign, checkFlagOrient, checkAdjacency } from './token_conformance.mjs';
+import { checkOrtho, checkGrid, checkNoCross, checkNoThru, checkNoOverlap, checkTextOverlap, checkWireThruText, checkLabelCrowd, checkDensity, checkBodyClearance, checkPage, checkModuleSpacing, checkCellSpacing, checkConnectorMountingPins, checkConnectorPinSemantics, checkFunctionalTopology, checkHighSpeedIntent, checkPassiveFootprints, checkAnnotPlace, checkAnnotSide, checkAnnotFull, checkRegionCoverage, checkDrc, judgeTokens, auditTokenCoverage, checkLabelAlign, checkFlagAlign, checkFlagOrient, checkAdjacency } from './token_conformance.mjs';
 
 /* IC U1(电源脚P1在(0,0)接VCC)+ 去耦cap C1(电源脚接VCC、地脚接GND)。nets=权威pin→net。 */
 const adjNets = { U1: { '1': 'VCC', '2': 'GND', '3': 'SIG' }, C1: { '1': 'VCC', '2': 'GND' } };
 const mkU1 = () => ({ designator: 'U1', bbox: { minX: 0, minY: 0, maxX: 40, maxY: 40 }, pins: [{ num: '1', x: 0, y: 20 }, { num: '2', x: 0, y: 10 }, { num: '3', x: 40, y: 20 }] });
+
+test('a two-signal local support capacitor must directly serve both numbered device pins, independent of cap pin order',()=>{
+	const device={designator:'U9',bbox:{minX:0,minY:0,maxX:40,maxY:40},pins:[
+		{num:'1',x:40,y:30},{num:'2',x:40,y:10},{num:'3',x:0,y:20}]};
+	const cap={designator:'C9',bbox:{minX:55,minY:15,maxX:65,maxY:25},pins:[{num:'1',x:60,y:10},{num:'2',x:60,y:30}]};
+	const model={components:[device,cap],wires:[{line:[40,10,60,10]},{line:[40,30,45,30]},{line:[60,30,70,30]}]};
+	const nets={U9:{'1':'BIAS','2':'SWITCH','3':'GND'},C9:{'1':'SWITCH','2':'BIAS'}};
+	for(const reverse of [false,true]){
+		if(reverse)cap.pins.reverse();
+		const result=checkAdjacency(model,{nets});
+		assert.equal(result.deviations.length,1);
+		assert.equal(result.deviations[0].kind,'local-support-bridge-not-direct');
+		assert.equal(result.deviations[0].pin,'2');
+		assert.equal(result.deviations[0].component,'U9');
+		assert.deepEqual(result.deviations[0].servedPins,['1']);
+	}
+	model.wires.push({line:[45,30,60,30]});
+	assert.equal(checkAdjacency(model,{nets}).conform,true);
+});
+
+test('vertical bias orientation follows authoritative rail semantics and locates the served signal axis',()=>{
+	const resistor={designator:'R9',bbox:{minX:45,minY:35,maxX:55,maxY:45},
+		pins:[{num:'1',x:50,y:30},{num:'2',x:50,y:50}]};
+	const model={components:[mkU1(),resistor],wires:[{line:[40,20,50,20]},{line:[50,20,50,30]}]};
+	const nets={...adjNets,R9:{'1':'SIG','2':'GND'}};
+	const result=checkAdjacency(model,{nets});
+	assert.deepEqual(result.deviations,[{kind:'pull-bias-wrong-side',designator:'R9',net:'SIG',railClass:'ground',
+		signalPin:'1',railPin:'2',at:[50,30],bbox:resistor.bbox,expected:'below-signal',axis:20,
+		served:[{designator:'U1',at:[40,20]}]}]);
+	nets.R9['2']='VCC';
+	assert.equal(checkAdjacency(model,{nets}).conform,true,'supply above signal is conventional');
+	resistor.pins[1]={num:'2',x:70,y:30};
+	assert.equal(checkAdjacency(model,{nets}).conform,true,'a sole static rail feed does not prove a bias role');
+	resistor.pins[1]={num:'2',x:50,y:10};
+	assert.equal(checkAdjacency(model,{nets}).conform,true,'a static supply feed alone cannot prove the pull-up role');
+	model.components.push({designator:'R8',bbox:{minX:60,minY:20,maxX:80,maxY:30},pins:[{num:'1',x:60,y:20},{num:'2',x:80,y:20}]});
+	nets.R8={'1':'SIG','2':'CONTROL'};
+	model.wires.push({line:[50,20,60,20]});
+	assert.ok(checkAdjacency(model,{nets}).deviations.some(d=>d.kind==='pull-bias-wrong-side'&&d.expected==='above-signal'));
+	resistor.pins[1]={num:'2',x:70,y:30};
+	const horizontal=checkAdjacency(model,{nets}).deviations.find(d=>d.kind==='pull-bias-horizontal');
+	assert.equal(horizontal.designator,'R9');assert.deepEqual(horizontal.railAt,[70,30]);
+	assert.equal(horizontal.expected,'vertical-above-signal');
+	nets.R9['2']='OTHER';
+	assert.equal(checkAdjacency(model,{nets}).conform,true,'series signal path is not a bias resistor');
+});
+
+test('declared reading rows expose each misaligned module with its measured box and grid shift',()=>{
+	const region=(id,x,y)=>({id,box:{minX:x-10,minY:y-10,maxX:x+50,maxY:y+50},
+		contentBox:{minX:x,minY:y,maxX:x+40,maxY:y+40},readingRow:{id:'row',axis:'y',align:'center',at:100}});
+	const regions=[region('a',0,0),region('b',110,80)];
+	const result=checkModuleSpacing({components:[]},{moduleRegions:regions});
+	assert.deepEqual(result.deviations,[{kind:'module-reading-row-misaligned',module:'a',row:'row',axis:'y',align:'center',
+		actual:20,expected:100,tolerance:10,bbox:{minX:0,minY:0,maxX:40,maxY:40},suggestedShift:80}]);
+	const aligned=checkModuleSpacing({components:[]},{moduleRegions:[region('a',0,80),regions[1]]});
+	assert.equal(aligned.conform,true);
+	regions[1].readingRow.at=120;
+	assert.ok(checkModuleSpacing({components:[]},{moduleRegions:regions}).deviations.some(d=>d.kind==='module-reading-row-inconsistent'));
+});
+
+test('text overlap tokens reject sub-two-unit intersections on complete geometry',()=>{
+	const model={components:[{id:'part',designator:'A1',bbox:{minX:30,minY:30,maxX:50,maxY:50},pins:[],attrs:[
+		{key:'Name',valueVisible:true,bbox:{minX:9,minY:2,maxX:20,maxY:8}},
+	]}],wires:[],netflags:[{kind:'power',net:'VCC',x:100,y:100,
+		bbox:{minX:95,minY:95,maxX:105,maxY:105},nameBox:{minX:0,minY:0,maxX:10,maxY:10}}]};
+	const result=checkTextOverlap(model);
+	assert.equal(result.conform,false);
+	assert.ok(result.deviations.some(d=>d.a==='name[VCC]'&&d.b==='attr:A1.Name'));
+	model.components[0].attrs[0].bbox.minX=10;
+	assert.equal(checkTextOverlap(model).conform,true);
+});
+
+test('functional reading rows measure the current anchor body rather than an aligned support envelope or stale cached box',()=>{
+ const region={id:'main',members:['U9'],box:{minX:-10,minY:-10,maxX:50,maxY:210},
+  contentBox:{minX:0,minY:0,maxX:40,maxY:200},readingBox:{minX:0,minY:90,maxX:40,maxY:110},
+  readingRow:{id:'flow',axis:'y',align:'center',at:100,anchor:'U9'}};
+ const model={components:[{designator:'U9',bbox:{minX:0,minY:140,maxX:40,maxY:160}}]};
+ const result=checkModuleSpacing(model,{moduleRegions:[region]});
+ assert.equal(result.deviations.length,1);assert.equal(result.deviations[0].actual,150);
+ assert.equal(result.deviations[0].anchor,'U9');assert.equal(result.deviations[0].suggestedShift,-50);
+ model.components[0].bbox={minX:0,minY:90,maxX:40,maxY:110};
+ assert.equal(checkModuleSpacing(model,{moduleRegions:[region]}).conform,true);
+ for(const anchor of ['missing',{},'U8']){
+  const r=checkModuleSpacing(model,{moduleRegions:[{...region,readingRow:{...region.readingRow,anchor}}]});
+  assert.equal(r.deviations[0].kind,'module-reading-anchor-invalid');
+ }
+ model.components.push(model.components[0]);
+ assert.equal(checkModuleSpacing(model,{moduleRegions:[region]}).deviations[0].kind,'module-reading-anchor-invalid');
+});
 
 test('T-ADJACENCY 不相邻:cap仅靠net标签连(与IC脚不同wire分量)→ ✗', () => {
 	const model = {
@@ -53,6 +142,20 @@ test('T-LABEL-CROWD locates overlapping label text and wire-through-label geomet
 	assert.equal(r.conform,false);
 	assert.ok(r.deviations.some(d=>d.kind==='label-text-overlap'&&d.a==='w1'&&d.b==='w2'));
 	assert.ok(r.deviations.some(d=>d.kind==='label-wire-through'));
+});
+
+test('label crowding covers readable annotation separation, including positive gaps and exact threshold contact',()=>{
+	const model={components:[{designator:'C9',attrs:[{key:'Designator',valueVisible:true,bbox:{minX:0,minY:0,maxX:9.2,maxY:8}}]}],
+		netflags:[{kind:'sig',net:'SIGNAL',wireId:'wire',x:10,y:7,bbox:{minX:10,minY:0,maxX:30,maxY:7}}],wires:[]};
+	const result=checkLabelCrowd(model);
+	assert.equal(result.deviations[0].kind,'label-annotation-gap');
+	assert.equal(result.deviations[0].gap,0.8);
+	assert.equal(result.deviations[0].text,'attr:C9.Designator');
+	model.components[0].attrs[0].bbox.maxX=8;
+	assert.equal(checkLabelCrowd(model).conform,true);
+	model.components[0].attrs[0].valueVisible=false;
+	model.components[0].attrs[0].bbox.maxX=15;
+	assert.equal(checkLabelCrowd(model).conform,true,'hidden metadata cannot render a crowding defect');
 });
 
 test('T-ANNOT-SIDE audits every fitted component, including multi-pin devices',()=>{
@@ -162,6 +265,20 @@ test('T-NOCROSS 0 crossing → 符合', () => {
 	const r = checkNoCross({ wires: [{ line: [0,0,10,0], net: 'A' }, { line: [20,0,30,0], net: 'B' }], components: [] });
 	assert.equal(r.token, 'T-NOCROSS');
 	assert.equal(r.conform, true);
+});
+
+test('T-NOCROSS rejects same-net interior crosses and collinear retraces', () => {
+	const r = checkNoCross({ components: [], netflags: [], wires: [
+		{ id: 'a', net: 'N', line: [0, 20, 40, 20] },
+		{ id: 'b', net: 'N', line: [20, 0, 20, 40] },
+		{ id: 'c', net: 'M', line: [0, 60, 40, 60] },
+		{ id: 'd', net: 'M', line: [20, 60, 50, 60] },
+	] });
+	assert.equal(r.conform, false);
+	assert.equal(r.detail.sameNetCrossings, 1);
+	assert.equal(r.detail.sameNetCollinear, 1);
+	assert.ok(r.deviations.some(d => d.kind === 'same-net-interior-crossing'));
+	assert.ok(r.deviations.some(d => d.kind === 'same-net-collinear-overlap'));
 });
 
 test('T-NOCROSS 只短接(中段相接)无交叉也不符合', () => {
@@ -364,6 +481,19 @@ test('T-NOOVERLAP exposes stable object ids and boxes for deterministic repair',
 	assert.deepEqual(d.pairs[0].a.bbox,{minX:0,minY:0,maxX:10,maxY:10});
 });
 
+test('T-NOOVERLAP returns the complete deterministic repair queue', () => {
+	const components = Array.from({ length: 10 }, (_, i) => ({
+		id: `c${i}`,
+		designator: `C${i + 1}`,
+		bbox: { minX: 0, minY: 0, maxX: 10, maxY: 10 },
+		pins: [],
+	}));
+	const d = checkNoOverlap({ components, wires: [], netflags: [] }).deviations[0];
+	assert.equal(d.n, 45);
+	assert.equal(d.pairs.length, d.n);
+	assert.equal(d.examples.length, d.n);
+});
+
 test('T-PAGE 抓到进入图框边带的可见器件标注', () => {
 	const model={components:[{designator:'C1',bbox:{minX:100,minY:100,maxX:120,maxY:120},pins:[],attrs:[
 		{key:'Designator',valueVisible:true,bbox:{minX:100,minY:185,maxX:115,maxY:193}},
@@ -422,6 +552,16 @@ test('T-ADJACENCY accepts two real labelled stubs for a local feedback-divider t
 	const result = checkAdjacency(model,{nets});
 	assert.equal(result.conform,true);
 	assert.deepEqual(result.detail.labelledDividerNets,['CTRL']);
+	const split=structuredClone(model);
+	split.components[2].pins[1].y=-10;
+	split.wires.push({id:'c',net:'CTRL',line:[100,-10,125,-10]});
+	split.netflags.push({kind:'sig',net:'CTRL',x:100,y:-10});
+	const broken=checkAdjacency(split,{nets});
+	assert.equal(broken.conform,false);
+	assert.deepEqual(broken.detail.labelledDividerNets,[]);
+	const defect=broken.deviations.find(d=>d.kind==='divider-junction-not-direct');
+	assert.deepEqual(defect.refs,['R1','R2']);
+	assert.deepEqual(defect.at,[40,30]);
 });
 
 test('T-ADJACENCY connector termination gets interface threshold while ordinary pulls stay strict', () => {
@@ -576,6 +716,58 @@ test('T-PIN-SEMANTICS:live 模式缺跨引脚拓扑复核时逐连接器失败�
 	assert.ok(r.deviations.some(d=>d.kind==='connector-topology-profile-missing'&&d.designator==='P4'));
 });
 
+test('T-FUNCTIONAL rejects a missing source-required part without a per-pin cascade',()=>{
+	const model={components:[{designator:'U1',pins:[{num:'1',name:'OSC_OUT',noConnected:true},{num:'2',name:'OSC_IN',noConnected:true}]}]};
+	const profiles=[{id:'timing-cell',source:'device specification',status:'PASS',note:'External resonator is required',components:[
+		{ref:'U1',pins:{1:{symbolNames:['OSC_OUT'],state:'connected'},2:{symbolNames:['OSC_IN'],state:'connected'}}},
+		{ref:'Y1',attributes:{Value:['24MHz']},pins:{1:{state:'connected'},2:{state:'connected'}}},
+	],relations:[{id:'drive',kind:'same-net',endpoints:[{ref:'U1',pin:'1'},{ref:'Y1',pin:'1'}]}]}];
+	const r=checkFunctionalTopology(model,{nets:{U1:{1:'',2:''}},profiles,requireEvidence:true});
+	assert.ok(r.deviations.some(d=>d.kind==='functional-component-missing'&&d.ref==='Y1'));
+	assert.equal(r.deviations.filter(d=>d.ref==='Y1').length,1);
+	assert.ok(r.deviations.some(d=>d.kind==='functional-pin-expected-connected'&&d.ref==='U1'&&d.pin==='1'));
+});
+
+test('T-FUNCTIONAL verifies arbitrary component attributes, pin states and net relations',()=>{
+	const model={components:[
+		{designator:'U1',pins:[{num:'1',name:'OSC_OUT',noConnected:false},{num:'2',name:'OSC_IN',noConnected:false}]},
+		{designator:'Y1',attrs:[{key:'Value',value:'24MHz'}],pins:[{num:'1',name:'A',noConnected:false},{num:'2',name:'B',noConnected:false},{num:'3',name:'CASE',noConnected:false}]},
+	]};
+	const profile={id:'timing-cell',source:'device specification',status:'PASS',note:'Required external timing source',components:[
+		{ref:'U1',pins:{1:{symbolNames:['OSC_OUT'],state:'connected'},2:{symbolNames:['OSC_IN'],state:'connected'}}},
+		{ref:'Y1',attributes:{Value:['24MHz']},pins:{1:{state:'connected'},2:{state:'connected'},3:{nets:['GND'],state:'connected'}}},
+	],relations:[
+		{id:'drive',kind:'same-net',endpoints:[{ref:'U1',pin:'1'},{ref:'Y1',pin:'1'}]},
+		{id:'sense',kind:'same-net',endpoints:[{ref:'U1',pin:'2'},{ref:'Y1',pin:'2'}]},
+		{id:'isolation',kind:'different-net',endpoints:[{ref:'U1',pin:'1'},{ref:'U1',pin:'2'}]},
+	]};
+	const nets={U1:{1:'CLK_A',2:'CLK_B'},Y1:{1:'CLK_A',2:'CLK_B',3:'GND'}};
+	assert.equal(checkFunctionalTopology(model,{nets,profiles:[profile],requireEvidence:true}).conform,true);
+	const bad=checkFunctionalTopology(model,{nets:{...nets,U1:{1:'CLK_A',2:'CLK_A'}},profiles:[profile],requireEvidence:true});
+	assert.ok(bad.deviations.some(d=>d.kind==='functional-topology-unexpected-short'&&d.id==='isolation'));
+	model.components[0].pins[0].noConnected=true;
+	assert.ok(checkFunctionalTopology(model,{nets,profiles:[profile],requireEvidence:true}).deviations.some(d=>d.kind==='functional-pin-expected-connected'));
+});
+
+test('T-FUNCTIONAL requires declared intent and reports unresolved relation pins',()=>{
+	const model={components:[{designator:'P1',pins:[{num:'1'}]}]};
+	assert.ok(checkFunctionalTopology(model,{nets:{},profiles:[],requireEvidence:true}).deviations.some(d=>d.kind==='functional-profiles-missing'));
+	const profiles=[{id:'interface',source:'specification',status:'PASS',note:'reviewed',components:[{ref:'P1'}],relations:[{id:'link',kind:'same-net',endpoints:[{ref:'P1',pin:'1'},{ref:'P1',pin:'2'}]}]}];
+	assert.ok(checkFunctionalTopology(model,{nets:{P1:{1:'N'}},profiles,requireEvidence:true}).deviations.some(d=>d.kind==='functional-topology-endpoint-missing'&&d.ref==='P1'&&d.pin==='2'));
+});
+
+test('T-FUNCTIONAL validates actual numeric ratings with units and closed bounds',()=>{
+	const part={designator:'C9',attrs:[{key:'Rating',value:'10V'}],pins:[]},model={components:[part]};
+	const spec={ref:'C9',attributeRanges:{Rating:{min:18,max:50,unit:'V'}}};
+	const profiles=[{id:'power',source:'manufacturer specification',status:'PASS',note:'Voltage margin',components:[spec]}];
+	const check=()=>checkFunctionalTopology(model,{nets:{},profiles,requireEvidence:true});
+	assert.ok(check().deviations.some(d=>d.kind==='functional-attribute-out-of-range'&&d.ref==='C9'&&d.got===10));
+	for(const value of ['18V','25 V','50V']){part.attrs[0].value=value;assert.equal(check().conform,true);}
+	for(const value of ['','25','25A','unknown']){part.attrs[0].value=value;assert.ok(check().deviations.some(d=>d.kind==='functional-attribute-range-evidence-invalid'));}
+	part.attrs[0].value='25V';spec.attributeRanges.Rating={min:50,max:18,unit:'V'};
+	assert.equal(check().conform,false);
+});
+
 test('T-PIN-SEMANTICS:证据声明的连接器若从候选模型消失也必须失败',()=>{
 	const profiles=[{ref:'J9',source:'table',pins:{1:{sourceSignal:'SIG',nets:['N'],state:'connected'}}}];
 	const topologyProfiles=[{id:'review',refs:['J9'],source:'spec',status:'PASS',note:'reviewed',relations:[]}];
@@ -609,6 +801,17 @@ test('T-PIN-SEMANTICS:封装证据必须绑定当前器件且源 UUID 一致，�
 	assert.ok(r.deviations.some(d=>d.kind==='connector-footprint-binding-mismatch'));
 });
 
+test('T-HIGHSPEED covers data polarity suffixes, including lower-case pairs, without loose suffix matching',()=>{
+	const nets={A:{1:'LINK_DP',2:'LINK_DM',3:'lane_p',4:'lane_n',5:'ADP',6:'ADM'}};
+	const r=checkHighSpeedIntent({}, {nets,requireEvidence:true});
+	assert.deepEqual(r.deviations.filter(d=>d.kind==='highspeed-pair-uncovered').map(d=>[d.positive,d.negative]),
+		[['LINK_DP','LINK_DM'],['lane_p','lane_n']]);
+	const profiles=[{source:'interface definitions',protocol:'serial',impedanceOhm:90,maxIntraPairSkewMil:5,
+		pairs:[{positive:'dp',negative:'dm',endpoints:{positive:[{ref:'A',pin:'1'}],negative:[{ref:'A',pin:'2'}]}}]}];
+	const connectorProfiles=[{ref:'A',pins:{1:{sourceSignal:'DP'},2:{sourceSignal:'DM'}}}];
+	assert.equal(checkHighSpeedIntent({}, {nets:{A:{1:'dp',2:'dm'}},profiles,connectorProfiles,requireEvidence:true}).conform,true);
+});
+
 test('T-HIGHSPEED:差分网必须有完整的约束和端点合同', () => {
 	const nets={J1:{1:'LINK0_P',2:'LINK0_N'},J2:{A:'LINK0_P',B:'LINK0_N'}};
 	const missing=checkHighSpeedIntent({}, {nets,requireEvidence:true});
@@ -619,6 +822,31 @@ test('T-HIGHSPEED:差分网必须有完整的约束和端点合同', () => {
 	assert.equal(checkHighSpeedIntent({}, {nets,profiles:[profile],requireEvidence:true}).conform,true);
 	profile.pairs[0].endpoints.negative=[{ref:'J1',pin:'2'}];
 	assert.ok(checkHighSpeedIntent({}, {nets,profiles:[profile],requireEvidence:true}).deviations.some(d=>d.kind==='highspeed-endpoints-mismatch'));
+});
+
+test('T-HIGHSPEED checks project pin sources across sheets even with no local connector',()=>{
+	const nets={A:{1:'L_P',2:'L_N'},B:{3:'L_P',4:'L_N'}};
+	const pair={positive:'L_P',negative:'L_N',endpoints:{
+		positive:[{ref:'A',pin:'1'},{ref:'B',pin:'3'}],negative:[{ref:'A',pin:'2'},{ref:'B',pin:'4'}]}};
+	const table=[['A','1','OUT+'],['A','2','OUT-'],['B','3','IN+'],['B','4','IN-']]
+		.map(([ref,pin,sourceSignal])=>({ref,pin,sourceSignal,source:'reference pin table'}));
+	const run=(sourcePins,connectorProfiles=[],mapping=pair,actual=nets)=>checkHighSpeedIntent({},{
+		nets:actual,profiles:[{protocol:'link',source:'link definition',impedanceOhm:90,maxIntraPairSkewMil:5,
+			pairs:[mapping],sourcePins}],connectorProfiles,requireEvidence:true});
+	const local=[{ref:'A',pins:{1:{sourceSignal:'OUT+'},2:{sourceSignal:'OUT-'}}}];
+	assert.equal(run(table).conform,true);
+	assert.equal(run(table,local).conform,true);
+	assert.equal(run(table.slice(2),local).conform,true);
+	assert.equal(run(table.slice(2)).conform,false);
+	assert.equal(run(table.slice(0,3),local).conform,false);
+	assert.equal(run([...table,table[2]]).conform,false);
+	assert.equal(run([{...table[0],source:''},...table.slice(1)]).conform,false);
+	assert.equal(run(table,[{ref:'A',pins:{1:{sourceSignal:'OUT+'}}}]).conform,false);
+	assert.equal(run(table,[{ref:'A',pins:{1:{sourceSignal:'OUT-'},2:{sourceSignal:'OUT-'}}}]).conform,false);
+	const flipped=structuredClone(pair);
+	flipped.endpoints.positive[1].pin='4';flipped.endpoints.negative[1].pin='3';
+	const result=run(table,local,flipped,{...nets,B:{3:'L_N',4:'L_P'}});
+	assert.deepEqual(result.deviations.map(d=>[d.kind,d.endpoint]),['B.4','B.3'].map(k=>['highspeed-endpoint-source-polarity-mismatch',k]));
 });
 
 test('T-HIGHSPEED:权威网表中新增的差分对不能漏出合同覆盖', () => {
@@ -639,6 +867,28 @@ test('T-PASSIVE:每个 R/C 都需要逐项电气依据和当前绑定封装源',
 	assert.equal(r.detail.checked,1);
 	r=checkPassiveFootprints(model,{profiles:[{ref:'R1',status:'PASS',source:'datasheet',note:'stress checked'}],footprintSources:[{footprintUuid:'fp',verified:false}],requireEvidence:true,requireLiveFootprintEvidence:true});
 	assert.ok(r.deviations.some(d=>d.kind==='passive-footprint-live-source-unverified'));
+	const checked=checkPassiveFootprints(model,{profiles:[{ref:'R1',status:'PASS',source:'sheet',note:'rated',
+		requiredAttributes:{'Supplier Part':'replacement'}}],footprintSources:[{footprintUuid:'fp',verified:true,sourceText:fp}]});
+	assert.equal(checked.deviations[0].kind,'passive-catalog-mismatch');
+	assert.equal(checked.deviations[0].ref,'R1');
+});
+
+test('T-PASSIVE: parallel review includes off-sheet and reversed capacitors, identifies wrong members and stale values',()=>{
+	const model={components:[{designator:'C1',x:25,y:40,attrs:[{key:'Value',value:'1nF'}]}]};
+	const nets={C1:{1:'a',2:'b'},C2:{1:'b',2:'a'},C3:{1:'a',2:'c'},R1:{1:'a',2:'b'}};
+	const review={members:['C1','C2'],nets:['a','b'],value:'1nF'};
+	const run=(change={},map=nets)=>checkPassiveFootprints(model,{
+		profiles:[{ref:'C1',parallelReview:{...review,...change}}],nets:map
+	}).deviations.filter(d=>/parallel|reviewed/.test(d.kind));
+	assert.deepEqual(run(),[]);
+	assert.deepEqual(run({members:['C1','C3']}),[{
+		kind:'passive-parallel-review-mismatch',ref:'C1',x:25,y:40,nets:['a','b'],missing:['C2'],stale:['C3']
+	}]);
+	assert.equal(run({value:'2nF'})[0].kind,'passive-reviewed-value-changed');
+	assert.equal(run({},null)[0].kind,'passive-parallel-netlist-missing');
+	assert.equal(run({nets:['a','c']})[0].kind,'passive-reviewed-nets-changed');
+	for(const change of [{members:['C2']},{members:['C1','C1']},{nets:['a','a']},{nets:['a','']},{value:''}])
+		assert.equal(run(change)[0].kind,'passive-parallel-review-invalid');
 });
 
 test('T-HIGHSPEED:差分端点必须与连接器来源信号及极性一致',()=>{
@@ -678,6 +928,21 @@ test('T-CONN-MOUNT:同侧机械脚必须汇到一条母线和一个向下地符�
 		{line:[40,20,55,20],net:''},{line:[40,40,55,40],net:''},{line:[55,20,55,60],net:''},
 	],netflags:[{id:'g',net:'GND',x:55,y:60,rotation:180}]};
 	assert.ok(checkConnectorMountingPins(upsideDown,{nets}).deviations.some(d=>d.kind==='connector-mount-ground-not-downward'));
+});
+
+test('mounting roles reject a shared wraparound return across numeric top/bottom pins',()=>{
+	const c={designator:'J9',bbox:{minX:0,minY:0,maxX:20,maxY:40},attrs:[],pins:[
+		{num:'1',name:'1',x:0,y:20,rot:180},{num:'2',name:'2',x:10,y:50,rot:90},{num:'3',name:'3',x:10,y:-10,rot:270}]};
+	const model={components:[c],wires:[{line:[10,50,10,60]},{line:[10,60,30,60]},
+		{line:[10,-10,10,-20]},{line:[10,-20,30,-20]},{line:[30,-20,30,80]},{line:[30,80,10,80]}],
+		netflags:[{id:'ground',net:'GND',x:10,y:80,rotation:270}]};
+	const profiles=[{ref:'J9',pins:{2:{semantic:'mount ground'},3:{role:'mount'}}}],nets={J9:{1:'SIG',2:'GND',3:'GND'}};
+	const r=checkConnectorMountingPins(model,{nets,profiles});
+	assert.equal(r.detail.candidates,2);const defect=r.deviations.find(d=>d.kind==='connector-mount-cross-side-return'&&d.component==='J9');
+	assert.deepEqual(defect.sides,['bottom','top']);assert.equal(defect.path.length,6);assert.equal(defect.pins.length,2);
+	const local={...model,wires:[{line:[10,50,10,65]},{line:[10,65,20,65]},{line:[10,-10,10,-25]}],
+	 netflags:[{id:'upper',net:'GND',x:20,y:65,rotation:90},{id:'lower',net:'GND',x:10,y:-25,rotation:0}]};
+	assert.equal(checkConnectorMountingPins(local,{nets,profiles}).conform,true);
 });
 
 test('T-FLAG-ALIGN:普通 NET 标签不得冒充 GND 符号，同时仍输出同侧分组证据',()=>{
@@ -735,6 +1000,17 @@ test('T-ANNOT-PLACE:标号阻值同侧(都在件上方)→符合', () => {
 	const r = checkAnnotPlace({ components: [c] });
 	assert.equal(r.detail.sameSidePct, 100);
 	assert.equal(r.conform, true);
+});
+
+test('T-ANNOT-PLACE:目录绑定保持隐藏时可用可见 Comment 作为人读值标注',()=>{
+	const c={designator:'R1',pins:[{x:-10,y:0},{x:10,y:0}],bbox:{minX:-8,minY:-2,maxX:8,maxY:2},attrs:[
+		{key:'Designator',value:'R1',valueVisible:true,x:-2,y:12,bbox:{minX:-2,minY:8,maxX:8,maxY:16}},
+		{key:'Name',value:'={Value}',valueVisible:false,x:-2,y:10},
+		{key:'Comment',value:'100k',valueVisible:true,x:-2,y:10,bbox:{minX:-2,minY:4,maxX:18,maxY:12}},
+	]};
+	const r=checkAnnotPlace({components:[c]});
+	assert.equal(r.detail.sameSidePct,100);
+	assert.equal(r.conform,true);
 });
 
 test('T-ANNOT-PLACE:标号阻值异侧(一上一下)→不符合', () => {
@@ -858,6 +1134,21 @@ test('T-FLAG-ORIENT:upward power symbol rejects a net name rendered below its an
 	assert.ok(checkFlagOrient(model).deviations.some(d=>d.kind==='power-flag-name-not-outward'));
 });
 
+test('T-FLAG-ORIENT rejects an upward ground even beyond the old passive association radius',()=>{
+	const r=checkFlagOrient({components:[],wires:[],netflags:[{
+		id:'flag',net:'GND',x:40,y:100,rotation:180,bbox:{minX:30,minY:110,maxX:50,maxY:120},
+	}]});
+	assert.equal(r.conform,false);
+	assert.ok(r.deviations.some(d=>d.kind==='ground-flag-points-upward'&&d.id==='flag'&&d.at[1]===100));
+});
+
+test('T-FLAG-ORIENT applies outward typography to downward supplies too',()=>{
+	const flag={id:'flag',net:'VDD',x:40,y:100,rotation:180,nameVisible:true,
+		nameBox:{minX:30,minY:110,maxX:50,maxY:118}};
+	assert.ok(checkFlagOrient({components:[],wires:[],netflags:[flag]}).deviations.some(d=>d.kind==='power-flag-name-not-outward'));
+	assert.equal(checkFlagOrient({components:[],wires:[],netflags:[{...flag,nameBox:{minX:30,minY:80,maxX:50,maxY:88}}]}).conform,true);
+});
+
 test('T-FLAG-ORIENT:side-facing power name must be vertically centered on its stub',()=>{
 	const bad={components:[],wires:[],netflags:[{id:'p',kind:'power',net:'+V',x:100,y:50,rotation:270,
 		nameVisible:true,nameRotation:0,bbox:{minX:104,minY:44,maxX:111,maxY:56},nameBox:{minX:115,minY:50,maxX:130,maxY:58}}]};
@@ -957,8 +1248,8 @@ test('设计 token 注册表与裁判结果一一对应，缺检/重复/未知�
 	const report = judgeTokens({ components: [], wires: [], netflags: [] }, { drc: { error: 0, warn: 0, info: 0 } });
 	assert.deepEqual(report.coverage, {
 		complete: true,
-		expected: 27,
-		checked: 27,
+		expected: 28,
+		checked: 28,
 		missing: [],
 		duplicate: [],
 		unexpected: [],
@@ -981,4 +1272,21 @@ test('judgeTokens 三层结构、无合成分、DRC≠0则不符合', () => {
 	assert.equal(rep.score, undefined);
 	assert.equal(rep.commercialPass, undefined);
 	assert.ok(rep.tier2.find(r => r.token === 'T-ORTHO'));
+});
+
+test('explicit passive bindings distinguish a blank source from a resolved cached UUID',async()=>{
+ const {enrichNetLabels}=await import('./source_labels.mjs');
+ const attrs=[{key:'Device',value:'dev'},{key:'Footprint',value:'fp'}];
+ const check=value=>{
+  const raw=attrs.map((a,i)=>JSON.stringify({type:'ATTR',id:'x'+i})+'||'+JSON.stringify({...a,parentId:'a',value:i?a.value:value})+'|').join('\n');
+  const model=enrichNetLabels({components:[{designator:'R1',id:'a',attrs}]},raw);
+  return checkPassiveFootprints(model,{profiles:[{ref:'R1',requireExplicitBindings:true}]}).deviations.filter(d=>d.kind==='passive-explicit-binding-mismatch');
+ };
+ assert.equal(check('')[0].id,'x0');
+ assert.equal(check('dev').length,0);
+});
+
+test('functional exclusions identify the physical instance and position',()=>{
+ const r=checkFunctionalTopology({components:[{id:'part',designator:'A1',x:10,y:20}]},{nets:{},profiles:[{id:'sub',excludedRefs:['A1']}]});
+ assert.deepEqual(r.deviations.find(d=>d.kind==='functional-excluded-part'),{id:'sub',kind:'functional-excluded-part',ref:'A1',primitiveId:'part',x:10,y:20});
 });

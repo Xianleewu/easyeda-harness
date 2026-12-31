@@ -2,6 +2,8 @@
 // and supply only cell translations; the operation moves every positioned
 // descendant as one rigid body and leaves connectivity and orientation intact.
 
+import { visiblePinSegments,visibleFlagTerminalSegments,visiblePinTexts } from './pin_geometry.mjs';
+
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 
 function descendantsByRoot(records) {
@@ -59,6 +61,41 @@ export function translateSourceCells(records, cells, { grid = 5 } = {}) {
     }
   }
   return { edit, roots, cells: cells.map(c => ({ id:c.id, roots:[...c.roots], dx:c.dx, dy:c.dy })) };
+}
+
+// Resolve all physical source roots of one declared region. Equal net names
+// on disconnected stubs never imply shared ownership; actual terminal contact
+// does. A physically shared root is a corridor and cannot move with one module.
+export function sourceRegionRoots(records,geometry,members) {
+  const refs=new Set(members||[]),roots=new Set(),sourceIds=new Set(records.map(r=>r.head.id));
+  const on=(x,y,l)=>l[0]===l[2]?Math.abs(x-l[0])<1e-6&&y>=Math.min(l[1],l[3])-1e-6&&y<=Math.max(l[1],l[3])+1e-6:
+    l[1]===l[3]&&Math.abs(y-l[1])<1e-6&&x>=Math.min(l[0],l[2])-1e-6&&x<=Math.max(l[0],l[2])+1e-6;
+  const groups=new Map();
+  for(const w of geometry.wires||[]){
+    const id=String(w.id||'').replace(/#\d+$/,'');
+    if(!sourceIds.has(id))throw new Error(`Region wire root has no source identity: ${id}`);
+    if(!groups.has(id))groups.set(id,{lines:[],owners:new Set()});
+    for(let i=0;i+3<(w.line||[]).length;i+=2)groups.get(id).lines.push(w.line.slice(i,i+4));
+  }
+  for(const c of geometry.components||[]){
+    if(refs.has(c.designator)){
+      if(!sourceIds.has(c.id))throw new Error(`Region component has no source identity: ${c.designator}`);
+      roots.add(c.id);refs.delete(c.designator);
+    }
+    for(const g of groups.values())if((c.pins||[]).some(p=>g.lines.some(l=>on(p.x,p.y,l))))g.owners.add(c.designator);
+  }
+  if(refs.size)throw new Error(`Region members missing: ${[...refs].join(',')}`);
+  const wanted=new Set(members);
+  for(const [id,g] of groups){
+    if(![...g.owners].some(ref=>wanted.has(ref)))continue;
+    if([...g.owners].some(ref=>!wanted.has(ref)))throw new Error(`Region root is a shared physical corridor: ${id}`);
+    roots.add(id);
+    for(const f of geometry.netflags||[])if(f.kind!=='sig'&&g.lines.some(l=>on(f.x,f.y,l))){
+      if(!sourceIds.has(f.id))throw new Error(`Region flag has no source identity: ${f.id}`);
+      roots.add(f.id);
+    }
+  }
+  return [...roots];
 }
 
 function recordsAt(records, edit) {
@@ -161,6 +198,96 @@ export function coLocateSourcePartAnnotations(records, edit, geometry, designato
   }
   placeSourceAttributes(records, edit, placements);
   return { edit, roots, placements };
+}
+
+// Reflow a complete annotation pair beside its own body, rather than nudging
+// individual colliding letters. Select the closest shared outside side from
+// measured geometry, then construct one left-aligned two-row stack there.
+// The caller supplies references only; the full candidate compiler remains
+// responsible for rejecting occupied corridors, other objects and page edges.
+export function stackSourcePartAnnotations(records, edit, geometry, designators, { grid = 5, rowGap = 2, sideByDesignator = {} } = {}) {
+  if (!(edit instanceof Map) || !Array.isArray(geometry?.components) || !Array.isArray(designators) || !designators.length)
+    throw new Error('Annotation stack needs complete source/geometry and references');
+  if (!(finite(grid) && grid > 0) || !(finite(rowGap) && rowGap >= 0)) throw new Error('Invalid annotation grid or gap');
+  const current = recordsAt(records, edit), placements = [], roots = [];
+  const down = n => Math.floor((n + 1e-9) / grid) * grid, up = n => Math.ceil((n - 1e-9) / grid) * grid;
+  const targets=new Set(designators.map(String));
+  const obstacles=[];
+  for(const t of visiblePinTexts(geometry))if(t.bbox)obstacles.push(t.bbox);
+  for(const c of geometry.components){
+    if(c.bbox)obstacles.push(c.bbox);
+    for(const a of c.attrs||[])if(a.bbox&&(a.valueVisible||a.keyVisible)&&!targets.has(c.designator))obstacles.push(a.bbox);
+  }
+  for(const o of [...(geometry.netflags||[]),...(geometry.texts||[])]){
+    if(o.bbox)obstacles.push(o.bbox);
+    if(o.nameBox)obstacles.push(o.nameBox);
+  }
+  for(const w of [...(geometry.wires||[]),...visiblePinSegments(geometry),...visibleFlagTerminalSegments(geometry)])
+    for(let i=0;i+3<(w.line||[]).length;i+=2){
+      const [x1,y1,x2,y2]=w.line.slice(i,i+4);
+      if(x1!==x2&&y1!==y2)throw new Error('Annotation corridor requires orthogonal geometry');
+      obstacles.push({minX:Math.min(x1,x2),maxX:Math.max(x1,x2),minY:Math.min(y1,y2),maxY:Math.max(y1,y2)});
+    }
+  for (const ref of new Set(designators.map(String))) {
+    const matches = geometry.components.filter(c => c.designator === ref);
+    const sourceMatches = current.filter(r => r.head.type === 'ATTR' && r.atom.key === 'Designator' && String(r.atom.value) === ref);
+    if (matches.length !== 1 || sourceMatches.length !== 1 || !matches[0].bbox)
+      throw new Error(`Missing unique source/geometry evidence for ${ref}`);
+    const component = matches[0], body = component.bbox, rootId = sourceMatches[0].atom.parentId;
+    const attrs = (component.attrs || []).filter(a => a.valueVisible === true && a.bbox &&
+      a.bbox.maxX > a.bbox.minX && a.bbox.maxY > a.bbox.minY);
+    const des = attrs.find(a => a.key === 'Designator');
+    const values = attrs.filter(a => ['Name','Value','Comment'].includes(a.key));
+    if (!des || values.length !== 1 || attrs.length !== 2) throw new Error(`Ambiguous visible annotation pair for ${ref}`);
+    const pair = [des, values[0]], width = Math.max(...pair.map(a => a.bbox.maxX - a.bbox.minX));
+    const heights = pair.map(a => a.bbox.maxY - a.bbox.minY);
+    const shared = outsideSides(pair[0].bbox, body).filter(s => outsideSides(pair[1].bbox, body).includes(s));
+    const group = {minX:Math.min(...pair.map(a=>a.bbox.minX)),maxX:Math.max(...pair.map(a=>a.bbox.maxX)),
+      minY:Math.min(...pair.map(a=>a.bbox.minY)),maxY:Math.max(...pair.map(a=>a.bbox.maxY))};
+    const distances = {above:body.minY-group.maxY,below:group.minY-body.maxY,left:body.minX-group.maxX,right:group.minX-body.maxX};
+    const side = sideByDesignator[ref] ?? shared.sort((a,b)=>distances[a]-distances[b] || a.localeCompare(b))[0];
+    if(side && !['above','below','left','right'].includes(side))throw new Error(`Invalid annotation side for ${ref}`);
+    if (!side) throw new Error(`Annotation pair needs a proven shared outside side for ${ref}`);
+    const rowStride = up(heights[0] + rowGap), height = rowStride + heights[1];
+    let x = side === 'left' ? down(body.minX-rowGap-width) : side === 'right' ? up(body.maxX+rowGap) : up(body.minX);
+    let y = side === 'above' ? down(body.minY-rowGap-height) : side === 'below' ? up(body.maxY+rowGap) : up(body.minY);
+    // Subtract obstacle shadows from a continuous same-side corridor. Choose
+    // the nearest feasible grid point analytically, without coordinate trials
+    // or invoking the judge as a search oracle.
+    const horizontal=side==='above'||side==='below',extent=horizontal?width:height;
+    const preferred=horizontal?x:y,lo=horizontal?body.minX-2*width:body.minY-2*height;
+    const hi=horizontal?body.maxX+width:body.maxY+height;
+    let intervals=[[lo,hi]];
+    for(const b of obstacles){
+      const cross=horizontal ? y<b.maxY+rowGap&&y+height>b.minY-rowGap : x<b.maxX+rowGap&&x+width>b.minX-rowGap;
+      if(!cross)continue;
+      const start=(horizontal?b.minX:b.minY)-rowGap-extent,end=(horizontal?b.maxX:b.maxY)+rowGap;
+      intervals=intervals.flatMap(([a,z])=>end<=a||start>=z?[[a,z]]:
+        [...(start>=a?[[a,Math.min(z,start)]]:[]),...(end<=z?[[Math.max(a,end),z]]:[])]);
+    }
+    const legal=intervals.map(([a,z])=>[up(a),down(z)]).filter(([a,z])=>a<=z)
+      .map(([a,z])=>Math.max(a,Math.min(z,Math.round(preferred/grid)*grid)))
+      .sort((a,b)=>Math.abs(a-preferred)-Math.abs(b-preferred)||a-b);
+    if(!legal.length){const error=new Error(`No measured annotation corridor for ${ref}`);
+      error.diagnostic={ref,side,body,width,height,x,y,lo,hi,intervals,
+        obstacles:obstacles.filter(b=>horizontal?y<b.maxY+rowGap&&y+height>b.minY-rowGap:x<b.maxX+rowGap&&x+width>b.minX-rowGap)};
+      throw error;
+    }
+    if(horizontal)x=legal[0];else y=legal[0];
+    obstacles.push({minX:x,maxX:x+width,minY:y,maxY:y+height});
+    let boxY = y;
+    for (const [index,attr] of pair.entries()) {
+      if (!finite(attr.x) || !finite(attr.y)) throw new Error(`Missing rendered annotation anchor for ${ref}.${attr.key}`);
+      const sourceAttr = current.find(r=>r.head.type==='ATTR'&&r.atom.parentId===rootId&&r.atom.key===attr.key);
+      if (!sourceAttr || (Number(sourceAttr.atom.rotation)||0)!==0)
+        throw new Error(`Missing or rotated source annotation for ${ref}.${attr.key}`);
+      placements.push({rootId,key:attr.key,x:x-(attr.bbox.minX-attr.x),y:boxY-(attr.bbox.minY-attr.y)});
+      boxY = y + rowStride;
+    }
+    roots.push(rootId);
+  }
+  placeSourceAttributes(records, edit, placements);
+  return {edit,roots,placements};
 }
 
 // Move exactly one free endpoint of an existing wire group, preserving an

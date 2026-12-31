@@ -20,6 +20,8 @@ test('blank title-block cells are unavailable to wires and parts', () => {
 	const r=pageQC({ components:[{designator:'U1',bbox:{minX:800,minY:50,maxX:820,maxY:70}}],
 		wires:[{net:'SIG',line:[650,80,750,80]}] },bounds);
 	assert.equal(r.findings.filter(f=>f.kind==='title-block-intrusion').length,2);
+	assert.deepEqual(r.findings.find(f=>f.id==='U1').bbox,{minX:800,minY:50,maxX:820,maxY:70});
+	assert.deepEqual(r.findings.find(f=>f.id==='U1').keepout,{minX:690,minY:-10,maxX:1010,maxY:160});
 });
 test('off-sheet decorations fail even when the circuit is inside', () => {
 	assert.equal(pageQC({rectangles:[{id:'frame',bbox:{minX:1010,minY:200,maxX:1100,maxY:300}}]},bounds).pass,false);

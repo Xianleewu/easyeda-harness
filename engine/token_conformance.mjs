@@ -4,6 +4,20 @@ import { geomQC } from './geom_qc.mjs';
 import { netflagNameBox, flagBox } from './structured_layout.mjs';
 import { pageQC } from './page_qc.mjs';
 import { auditPassiveFootprints, passiveKind } from './passive_footprint_audit.mjs';
+import { visiblePinSegments, visibleFlagTerminalSegments, flagTerminalWireFindings,pinShaftWireFindings,visiblePinTexts,markerTextFindings,pinEdgeFindings } from './pin_geometry.mjs';
+import { flagNameGeometry } from './flag_typography.mjs';
+import { measureLocalDividerGap } from './local_divider_gap.mjs';
+import {inferLowSideOutputCells,outputCellNameFindings} from './output_cell_roles.mjs';
+import {inferSeriesFeedCells,seriesFeedFindings,shortestWirePath} from './series_feed_roles.mjs';
+import {signalNameLeafFindings,signalNameGeometry} from './signal_name_geometry.mjs';
+import {parallelAnnotationFindings} from './parallel_annotation_geometry.mjs';
+import {bankSupplyFindings} from './bank_supply_geometry.mjs';
+import {resonatorCompactFindings} from './resonator_compact_geometry.mjs';
+import {resonatorServiceSideFindings} from './resonator_service_side.mjs';
+import {supportBridgeCompactFindings,supportNameCorridorFindings} from './support_bridge_geometry.mjs';
+import {inputReturnFindings} from './input_return_roles.mjs';
+import {passiveSupportFindings} from './passive_support_roles.mjs';
+import {readingRowBox} from './region_evidence.mjs';
 
 const res = (id, deviations, detail) => ({ token: id, conform: deviations.length === 0, deviations, detail });
 
@@ -50,6 +64,8 @@ function geomCounts(model) {
 	const g = geomQC(model);
 	return {
 		cross: g.crossings || 0,
+		sameCross: g.sameNetCrossings || 0,
+		sameOverlap: g.sameNetCollinear || 0,
 		shorts: (g.collinear || 0) + (g.endpointShort || 0) + (g.endpointOnWire || 0),
 		thru: (g.wireThruComp || []).length + (g.wireThruPin || []).length,
 		overlap: (g.overlaps || []).length,
@@ -62,17 +78,25 @@ export function checkNoCross(model) {
 	const c = geomCounts(model);
 	const dev = [];
 	const crossingExamples = (c.raw.crossEx || []).slice(0, 8);
+	const sameCrossExamples = (c.raw.sameCrossEx || []).slice(0, 8);
+	const sameOverlapExamples = (c.raw.sameCollEx || []).slice(0, 8);
 	const shortExamples = [
 		...(c.raw.collEx || []),
 		...(c.raw.endEx || []),
 		...(c.raw.eowEx || []),
 	].slice(0, 8);
 	if (c.cross > 0) dev.push({ kind: 'crossing', n: c.cross, examples: crossingExamples });
+	if (c.sameCross > 0) dev.push({ kind: 'same-net-interior-crossing', n: c.sameCross, examples: sameCrossExamples });
+	if (c.sameOverlap > 0) dev.push({ kind: 'same-net-collinear-overlap', n: c.sameOverlap, examples: sameOverlapExamples });
 	if (c.shorts > 0) dev.push({ kind: 'mid-segment-touch', n: c.shorts, examples: shortExamples });
 	return res('T-NOCROSS', dev, {
 		crossings: c.cross,
+		sameNetCrossings: c.sameCross,
+		sameNetCollinear: c.sameOverlap,
 		shorts: c.shorts,
 		crossingExamples,
+		sameCrossExamples,
+		sameOverlapExamples,
 		shortExamples,
 	});
 }
@@ -82,11 +106,12 @@ export function checkNoThru(model) {
 	const c = geomCounts(model);
 	const componentExamples = (c.raw.wireThruComp || []).slice(0, 8);
 	const pinExamples = (c.raw.wireThruPin || []).slice(0, 8);
-	return res('T-NOTHRU', c.thru ? [{
+	const terminalFindings=[...flagTerminalWireFindings(model),...pinShaftWireFindings(model)];
+	return res('T-NOTHRU', [...(c.thru ? [{
 		kind: 'wire-through-object',
 		n: c.thru,
 		examples: [...componentExamples, ...pinExamples].slice(0, 8),
-	}] : [], { thru: c.thru, componentExamples, pinExamples });
+	}] : []),...terminalFindings], { thru: c.thru+terminalFindings.length, componentExamples, pinExamples });
 }
 
 // T-NOTHRU-TEXT: 导线不得穿过【文字】内部(可见标注 / sig net标签 / 电源地符号网名)。
@@ -104,29 +129,35 @@ export function checkWireThruText(model) {
 			segs.push({ a, b, net: w.net });
 		}
 	}
+	for (const p of visiblePinSegments(model)) segs.push({a:p.line.slice(0,2),b:p.line.slice(2),component:p.component,pin:p.pin});
+	for (const p of visibleFlagTerminalSegments(model)) segs.push({a:p.line.slice(0,2),b:p.line.slice(2),flagId:p.flagId,pin:p.pin,net:p.net});
 	const texts = [];
+ for(const t of visiblePinTexts(model))if(t.bbox)texts.push({tag:`pin:${t.component}.${t.pin}.${t.key}`,box:t.bbox,component:t.component,pin:t.pin});
 	for (const c of model.components || []) {
 		const pins = (c.pins || []).map(p => [p.x, p.y]);
 		for (const a of (c.attrs || [])) if (a.bbox && (a.valueVisible || a.keyVisible))
 			texts.push({ tag: `attr:${c.designator}.${a.key || '?'}`, box: a.bbox, ownPins: pins });
 	}
+	for(const t of model.texts||[])if(t.bbox)texts.push({tag:`text:${t.id||t.text||'?'}`,box:t.bbox,ownPins:[]});
 	for (const f of (model.netflags || [])) {
 		const k = f.kind || classOfNet(f.net);
 		if (k === 'sig') { if (f.bbox) texts.push({ tag: `label[${f.net}]`, box: f.bbox, ownPins: [] }); }
 		else { const nb = netflagNameBox(f, k); if (nb) texts.push({ tag: `name[${f.net}]`, box: nb, ownPins: [] }); }
 	}
-	const ins = r => ({ minX: r.minX + 1, minY: r.minY + 1, maxX: r.maxX - 1, maxY: r.maxY - 1 });
 	const thru = (s, r) => {                                  /* 轴向段穿矩形内部(端点贴边不算) */
-		const ri = ins(r);
-		if (s.a[0] === s.b[0]) { const x = s.a[0]; if (x <= ri.minX || x >= ri.maxX) return false; const y0 = Math.min(s.a[1], s.b[1]), y1 = Math.max(s.a[1], s.b[1]); return y0 < ri.maxY && y1 > ri.minY; }
-		if (s.a[1] === s.b[1]) { const y = s.a[1]; if (y <= ri.minY || y >= ri.maxY) return false; const x0 = Math.min(s.a[0], s.b[0]), x1 = Math.max(s.a[0], s.b[0]); return x0 < ri.maxX && x1 > ri.minX; }
+		const ri = r; // Rendered text is a keepout; do not shrink away real edge intrusions.
+		const epsilon=1e-6; // API rotations can return 50.00000000000006 on a 50-unit boundary.
+		if (Math.abs(s.a[0]-s.b[0])<epsilon) { const x = s.a[0]; if (x <= ri.minX+epsilon || x >= ri.maxX-epsilon) return false; const y0 = Math.min(s.a[1], s.b[1]), y1 = Math.max(s.a[1], s.b[1]); return y0 < ri.maxY-epsilon && y1 > ri.minY+epsilon; }
+		if (Math.abs(s.a[1]-s.b[1])<epsilon) { const y = s.a[1]; if (y <= ri.minY+epsilon || y >= ri.maxY-epsilon) return false; const x0 = Math.min(s.a[0], s.b[0]), x1 = Math.max(s.a[0], s.b[0]); return x0 < ri.maxX-epsilon && x1 > ri.minX+epsilon; }
 		return false;
 	};
 	const dev = [];
 	for (const t of texts) for (const s of segs) {
+		if(t.component===s.component&&t.pin===s.pin&&t.pin!==undefined)continue; // Immutable same-pin library composition.
 		if (!thru(s, t.box)) continue;
 		dev.push({
-			kind: 'wire-through-text',
+			kind: s.flagId ? 'flag-terminal-through-text' : s.pin ? 'pin-through-text' : 'wire-through-text',
+			...(s.flagId ? {id:s.flagId} : s.pin ? {component:s.component,pin:s.pin} : {}),
 			text: t.tag,
 			net: s.net || '',
 			segment: [s.a[0], s.a[1], s.b[0], s.b[1]],
@@ -137,7 +168,7 @@ export function checkWireThruText(model) {
 	return res('T-NOTHRU-TEXT', dev, { thru: dev.length });
 }
 
-export function checkLabelCrowd(model) {
+export function checkLabelCrowd(model,options={}) {
 	const v=tokenById('T-LABEL-CROWD').value;
 	const labels=(model.netflags||[]).filter(f=>(f.kind||classOfNet(f.net))==='sig'&&f.bbox&&
 		[f.bbox.minX,f.bbox.minY,f.bbox.maxX,f.bbox.maxY].every(Number.isFinite));
@@ -145,12 +176,19 @@ export function checkLabelCrowd(model) {
 	const overlap=(a,b)=>a.minX<b.maxX&&b.minX<a.maxX&&a.minY<b.maxY&&b.minY<a.maxY;
 	const gap=(a,b)=>Math.hypot(Math.max(0,a.minX-b.maxX,b.minX-a.maxX),Math.max(0,a.minY-b.maxY,b.minY-a.maxY));
 	const id=f=>f.wireId||`${f.net}@${X(f)},${Y(f)}`;
-	const dev=[];
+	const dev=[...supportNameCorridorFindings(model,{nets:options.nets,classify:classOfNet})];
 	for(let i=0;i<labels.length;i++)for(let j=i+1;j<labels.length;j++){
 		const a=labels[i],b=labels[j];
 		if(overlap(a.bbox,b.bbox))dev.push({kind:'label-text-overlap',a:id(a),b:id(b),aBox:{...a.bbox},bBox:{...b.bbox}});
 		else if(a.alignMode===b.alignMode&&Math.abs(X(a)-X(b))<=v.xTol&&gap(a.bbox,b.bbox)<v.minTextGap)
 			dev.push({kind:'label-text-gap',a:id(a),b:id(b),gap:+gap(a.bbox,b.bbox).toFixed(2),minGap:v.minTextGap});
+	}
+	for(const label of labels)for(const c of model.components||[])for(const attr of c.attrs||[]){
+		if(!(attr.valueVisible||attr.keyVisible)||!attr.bbox||!(attr.bbox.maxX>attr.bbox.minX&&attr.bbox.maxY>attr.bbox.minY))continue;
+		const distance=gap(label.bbox,attr.bbox);
+		if(distance<v.minTextGap)dev.push({kind:'label-annotation-gap',label:id(label),net:label.net,
+			designator:c.designator,text:`attr:${c.designator}.${attr.key}`,gap:+distance.toFixed(2),minGap:v.minTextGap,
+			labelBox:{...label.bbox},textBox:{...attr.bbox}});
 	}
 	for(const d of checkWireThruText(model).deviations.filter(d=>String(d.text||'').startsWith('label[')))
 		dev.push({kind:'label-wire-through',label:d.text,net:d.net,segment:d.segment,textBox:d.textBox});
@@ -177,9 +215,10 @@ export function checkTextOverlap(model) {
 		const gb = f.bbox || (k !== 'sig' && Number.isFinite(tx) && Number.isFinite(ty) ? flagBox(k, tx, ty) : null);
 		if (gb) others.push({ tag: k === 'sig' ? `label[${f.net}]` : `[${f.net}]`, box: gb });
 	}
-	const ins = r => ({ minX: r.minX + 1, minY: r.minY + 1, maxX: r.maxX - 1, maxY: r.maxY - 1 });
-	const ov = (a, b) => { const x = ins(a), y = ins(b); return x.minX < y.maxX && y.minX < x.maxX && x.minY < y.maxY && y.minY < x.maxY; };
-	const dev = [];
+	// Supply names are rendered text, so even a narrow positive intersection
+	// violates DR4/DR5. Exact boundary contact remains non-overlapping.
+	const ov = (a, b) => a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY;
+	const dev = [...markerTextFindings(model),...pinEdgeFindings(model)];
 	for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++)
 		if (ov(names[i].box, names[j].box)) dev.push({ kind: 'text-overlap', a: names[i].tag, b: names[j].tag });
 	for (const n of names) for (const o of others) if (ov(n.box, o.box)) dev.push({ kind: 'text-overlap', a: n.tag, b: o.tag });
@@ -189,8 +228,8 @@ export function checkTextOverlap(model) {
 // T-NOOVERLAP: 可见对象无重叠(严标 max=0)
 export function checkNoOverlap(model) {
 	const c = geomCounts(model);
-	const examples = (c.raw.overlaps || []).slice(0, 8);
-	const pairs=(c.raw.overlapDetails||[]).slice(0,8);
+	const examples = c.raw.overlaps || [];
+	const pairs = c.raw.overlapDetails || [];
 	return res('T-NOOVERLAP', c.overlap ? [{ kind: 'overlap', n: c.overlap, examples, pairs }] : [], { overlap: c.overlap, examples, pairs });
 }
 
@@ -300,6 +339,34 @@ export function checkModuleSpacing(model, opts = {}) {
 		const smallest = Math.min(pad.left, pad.top, pad.right, pad.bottom);
 		if (smallest < v.minInnerPadding) dev.push({ kind: 'module-inner-padding', module: r.name, padding: +smallest.toFixed(1), minInnerPadding: v.minInnerPadding });
 	}
+	// Rulebook §2.12: declared reading rows share a centreline or baseline.
+	// Use the existing coarse drawing grid (two pin-grid steps), not a new
+	// aesthetic percentage. The fixed target survives incremental commits.
+	const coarseGrid=2*tokenById('T-GRID').value.grid;
+	const rowContracts=new Map();
+	for(const region of regions){
+		const row=region.readingRow;if(!row)continue;
+		const module=region.name||region.module||region.id||'?';
+		if(!row.id||!['x','y'].includes(row.axis)||!['min','max','center'].includes(row.align)||!Number.isFinite(row.at)){
+			dev.push({kind:'module-reading-row-invalid',module,readingRow:row});continue;
+		}
+		const contract=JSON.stringify([row.axis,row.align,row.at]);
+		if(rowContracts.has(row.id)&&rowContracts.get(row.id)!==contract){
+			dev.push({kind:'module-reading-row-inconsistent',module,row:row.id});continue;
+		}
+		rowContracts.set(row.id,contract);
+		const box=readingRowBox(model,region);
+		if(!box){
+			dev.push({kind:'module-reading-anchor-invalid',module,anchor:row.anchor??null,
+				expected:'one measurable fitted anchor belonging to this module'});continue;
+		}
+		const lo=box[row.axis==='x'?'minX':'minY'],hi=box[row.axis==='x'?'maxX':'maxY'];
+		const actual=row.align==='min'?lo:row.align==='max'?hi:(lo+hi)/2;
+		if(Math.abs(actual-row.at)>coarseGrid)dev.push({kind:'module-reading-row-misaligned',module,row:row.id,
+			axis:row.axis,align:row.align,actual,expected:row.at,tolerance:coarseGrid,bbox:{...box},
+			...(row.anchor!==undefined?{anchor:row.anchor}:{}),
+			suggestedShift:Math.round((row.at-actual)/tokenById('T-GRID').value.grid)*tokenById('T-GRID').value.grid});
+	}
 	for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
 		if (!boxes[i].content || !boxes[j].content) continue;
 		const gap = boxGap(boxes[i].content, boxes[j].content);
@@ -329,12 +396,33 @@ export function checkCellSpacing(model, opts = {}) {
 		return res('T-CELL-SPACING', dev, { cells: 0, ...v });
 	}
 	const rows = cells.map(c => ({ id: c.id || c.name || c.role || '?', module: c.module || '', box: c.box, content: c.contentBox || c.actualBox || c.box,
-		related: new Set(c.relatedTo || []), compact: new Set(c.compactWith || []) }));
+		flowTo: c.flowTo, related: new Set(c.relatedTo || []), compact: new Set(c.compactWith || []) }));
 	for (const c of rows) {
 		if (!c.module) dev.push({ kind: 'cell-module-missing', cell: c.id });
 		if (!c.box || !c.content) { dev.push({ kind: 'cell-box-missing', cell: c.id }); continue; }
 		const pad = Math.min(c.content.minX-c.box.minX,c.content.minY-c.box.minY,c.box.maxX-c.content.maxX,c.box.maxY-c.content.maxY);
 		if (pad < v.minInnerPadding) dev.push({ kind: 'cell-inner-padding', cell: c.id, padding:+pad.toFixed(1), minInnerPadding:v.minInnerPadding });
+	}
+	// Rulebook §2.2: declared flow has an order as well as a distance.
+	// Compact spacing can shorten a positive gap, but cannot reverse that order.
+	const grid=tokenById('T-GRID').value.grid;
+	for(const c of rows){
+		if(c.flowTo===undefined)continue;
+		if(!Array.isArray(c.flowTo)){dev.push({kind:'cell-flow-invalid',cell:c.id,flowTo:c.flowTo});continue;}
+		const seen=new Set();
+		for(const flow of c.flowTo){
+			const peers=rows.filter(p=>p.id===flow?.cell),key=JSON.stringify([flow?.cell,flow?.axis,flow?.direction]);
+			if(!flow||!['x','y'].includes(flow.axis)||!['increasing','decreasing'].includes(flow.direction)||
+				peers.length!==1||peers[0]===c||peers[0].module!==c.module||seen.has(key)){
+				dev.push({kind:'cell-flow-invalid',cell:c.id,flowTo:flow});continue;
+			}
+			seen.add(key);const peer=peers[0];if(!c.content||!peer.content)continue;
+			const suffix=flow.axis.toUpperCase(),sign=flow.direction==='increasing'?1:-1;
+			const gap=sign===1?peer.content['min'+suffix]-c.content['max'+suffix]:c.content['min'+suffix]-peer.content['max'+suffix];
+			if(gap<0)dev.push({kind:'cell-flow-reversed',cell:c.id,peer:peer.id,module:c.module,axis:flow.axis,direction:flow.direction,
+				gap:+gap.toFixed(3),expected:'source precedes target along declared axis',bbox:{...c.content},peerBox:{...peer.content},
+				suggestedShift:-sign*Math.ceil((v.minGap-gap)/grid)*grid});
+		}
 	}
 	for (let i=0;i<rows.length;i++) for(let j=i+1;j<rows.length;j++) {
 		const a=rows[i],b=rows[j]; if(!a.content||!b.content)continue;
@@ -373,7 +461,9 @@ export function checkConnectorMountingPins(model, opts = {}) {
 		if (!/^(J|P|CN|CON)\d/i.test(c.designator || '')) continue;
 		const n=declaredCount(c);
 		for(const p of c.pins||[]){
-			const num=Number(p.num), semantic=/^(EH|SHIELD|SHELL|MH|MP|MOUNT)/i.test(String(p.name||''));
+			const profile=opts.profiles?.find(profile=>profile.ref===c.designator)?.pins?.[p.num];
+			const declaredMetal=profile&&/\b(mount|mounting|shield|shell|mechanical)\b/i.test(String(profile.role||profile.semantic||''));
+			const num=Number(p.num), semantic=/^(EH|SHIELD|SHELL|MH|MP|MOUNT)/i.test(String(p.name||''))||declaredMetal;
 			if(!semantic&&!(Number.isFinite(num)&&Number.isFinite(n)&&num>n))continue;
 			candidates.push({c,p});
 		}
@@ -399,7 +489,7 @@ export function checkConnectorMountingPins(model, opts = {}) {
 		for(let i=0;i<segs.length;i++)for(let j=i+1;j<segs.length;j++)if(cross(segs[i],segs[j]))uni(segs[i].wi,segs[j].wi);
 		const rootsAt=p=>[...new Set(segs.filter(s=>on(p,s)).map(s=>find(s.wi)))];
 		const sideOf=(c,p)=>{const pr=p.rotation??p.rot;if(pr!==null&&pr!==undefined&&Number.isFinite(Number(pr))){const r=((Number(pr)%360)+360)%360;if(r===0)return'right';if(r===180)return'left';if(r===90)return'bottom';if(r===270)return'top';}if(!c.bbox)return'?';const cx=(c.bbox.minX+c.bbox.maxX)/2,cy=(c.bbox.minY+c.bbox.maxY)/2;return Math.abs(p.x-cx)>=Math.abs(p.y-cy)?(p.x>=cx?'right':'left'):(p.y>=cy?'bottom':'top');};
-		const groups=new Map();for(const item of candidates){if(!Number.isFinite(item.p.x)||!Number.isFinite(item.p.y))continue;const k=`${item.c.designator}:${sideOf(item.c,item.p)}`;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(item);}
+		const groups=new Map();for(const item of candidates){if(exceptions.has(`${item.c.designator}.${item.p.num}`)||!Number.isFinite(item.p.x)||!Number.isFinite(item.p.y))continue;const k=`${item.c.designator}:${sideOf(item.c,item.p)}`;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(item);}
 		for(const [group,items] of groups){if(items.length<2)continue;const side=group.split(':').at(-1),pinRoots=items.map(({p})=>rootsAt([p.x,p.y])),flat=[...new Set(pinRoots.flat())];
 			if(pinRoots.some(x=>x.length!==1)||flat.length!==1){dev.push({kind:'connector-mount-ground-not-shared',component:items[0].c.designator,side,pins:items.map(x=>x.p.num),wireRoots:flat.length});continue;}
 			const root=flat[0],groundFlags=flags.filter(f=>classOfNet(f.net)==='ground'&&Number.isFinite(f.x??f.textX)&&rootsAt([f.x??f.textX,f.y??f.textY]).includes(root));
@@ -410,6 +500,38 @@ export function checkConnectorMountingPins(model, opts = {}) {
 				// Live EasyEDA coordinates put a visually downward Ground flag below
 				// a vertical side group at the smaller Y side, with rotation 0.
 				if(fy>=minY||rotation!==null&&rotation!==0)dev.push({kind:'connector-mount-ground-not-downward',component:items[0].c.designator,side,flag:f.id||f.net||'?',at:[f.x??f.textX,fy],rotation});
+			}
+		}
+		// Opposite symbol sides are distinct local return cells. An equal ground
+		// net connects them electrically; a drawn wraparound bus obscures intent.
+		const graphs=new Map();
+		for(const {c,p} of candidates){
+			if(exceptions.has(`${c.designator}.${p.num}`))continue;
+			const rs=rootsAt([p.x,p.y]);if(rs.length!==1)continue;
+			const key=`${c.designator}:${rs[0]}`;
+			if(!graphs.has(key))graphs.set(key,{c,root:rs[0],pins:[]});graphs.get(key).pins.push(p);
+		}
+		for(const {c,root,pins} of graphs.values()){
+			const sides=[...new Set(pins.map(p=>sideOf(c,p)))];
+			if(sides.length>1){
+				dev.push({kind:'connector-mount-cross-side-return',component:c.designator,sides,
+					pins:pins.map(p=>({pin:String(p.num),side:sideOf(c,p),at:[p.x,p.y]})),bbox:c.bbox,
+					path:segs.filter(s=>find(s.wi)===root).map(s=>[...s.a,...s.b]),
+					wireIds:[...new Set(wires.filter((w,i)=>find(i)===root).map(w=>String(w.id||'').replace(/#\d+$/,'')))],
+					required:'One local built-in ground endpoint per symbol-side group; no cross-side wraparound bus'});
+				continue;
+			}
+			// A lone top/bottom tab has a valid outward local escape, including
+			// a side-facing ground. It must not be forced around the symbol merely
+			// to put its ground below every tab on the other side.
+			if(sides[0]==='top'||sides[0]==='bottom')continue;
+			const fs=flags.filter(f=>classOfNet(f.net)==='ground'&&rootsAt([f.x??f.textX,f.y??f.textY]).includes(root));
+			if(fs.length!==1)continue;
+			const f=fs[0],fy=f.y??f.textY,rotation=Number.isFinite(f.rotation)?((f.rotation%360)+360)%360:null;
+			if(fy>=Math.min(...pins.map(p=>p.y))||rotation!==null&&rotation!==0){
+				if(dev.some(d=>d.kind==='connector-mount-ground-not-downward'&&d.component===c.designator&&d.flag===(f.id||f.net||'?')))continue;
+				dev.push({kind:'connector-mount-ground-not-downward',component:c.designator,pins:pins.map(p=>String(p.num)),
+					flag:f.id||f.net||'?',at:[f.x??f.textX,fy],rotation,expected:'one downward return below all mounting terminals'});
 			}
 		}
 	}
@@ -575,23 +697,140 @@ export function checkConnectorPinSemantics(model, { nets, profiles, footprintPro
 	return res('T-PIN-SEMANTICS', dev, { connectors: components.length, profiles: declared.length, footprintProfiles:footprints.size, checkedPins,topologyProfiles:topology.profiles,topologyRelations:topology.relations,topologyCoveredConnectors:topology.coveredConnectors });
 }
 
+// Source-cited functional cells use the same authoritative pin-to-net truth as
+// connector semantics, but apply to arbitrary parts. Circuit-specific intent
+// remains in the private profile; this checker only enforces its generic shape.
+export function checkFunctionalTopology(model, { nets, profiles, requireEvidence = false } = {}) {
+	const declared=Array.isArray(profiles)?profiles:[],dev=[];
+	if(!declared.length){
+		if(requireEvidence&&(model.components||[]).some(c=>String(c.designator||'').trim()))
+			dev.push({kind:'functional-profiles-missing'});
+		return res('T-FUNCTIONAL',dev,{profiles:0,components:0,pins:0,relations:0});
+	}
+	if(!nets)dev.push({kind:'functional-netlist-missing'});
+	const components=new Map((model.components||[]).map(c=>[String(c.designator||''),c]));
+	const seenProfiles=new Set(),checkedComponents=new Set(),checkedPins=new Set(),missingComponents=new Set();
+	let relationCount=0;
+	for(const profile of declared){
+		const id=String(profile?.id||'').trim()||'unnamed';
+		if(seenProfiles.has(id))dev.push({kind:'functional-profile-duplicate',id});
+		seenProfiles.add(id);
+		if(requireEvidence&&!String(profile?.source||'').trim())dev.push({kind:'functional-source-missing',id});
+		if(requireEvidence&&String(profile?.status||'').toUpperCase()!=='PASS')dev.push({kind:'functional-review-open',id,status:profile?.status||''});
+		if(requireEvidence&&!String(profile?.note||'').trim())dev.push({kind:'functional-note-missing',id});
+		for(const ref of profile.excludedRefs||[]){
+			const part=components.get(ref);
+			if(part)dev.push({kind:'functional-excluded-part',id,ref,primitiveId:part.id,x:part.x,y:part.y});
+		}
+		const specs=Array.isArray(profile?.components)?profile.components:[];
+		if(!specs.length){dev.push({kind:'functional-components-missing',id});continue;}
+		const profileRefs=new Set();
+		for(const spec of specs){
+			const ref=String(spec?.ref||'').trim();
+			if(!ref){dev.push({kind:'functional-component-ref-missing',id});continue;}
+			if(profileRefs.has(ref)){dev.push({kind:'functional-component-duplicate',id,ref});continue;}
+			profileRefs.add(ref);checkedComponents.add(ref);
+			const component=components.get(ref);
+			if(!component){missingComponents.add(ref);dev.push({kind:'functional-component-missing',id,ref});continue;}
+			for(const [key,expected] of Object.entries(spec?.attributes||{})){
+				const actual=componentAttribute(component,key);
+				if(!semanticValueMatches(actual,expected))dev.push({kind:'functional-attribute-mismatch',id,ref,attribute:key,got:actual,expect:expected});
+			}
+			for(const [key,range] of Object.entries(spec?.attributeRanges||{})){
+				const actual=componentAttribute(component,key),match=actual.trim().match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([^\d\s]*)$/);
+				const value=match?Number(match[1]):NaN,unit=match?.[2]||'';
+				const valid=range&&typeof range==='object'&&(Number.isFinite(range.min)||Number.isFinite(range.max))&&
+					(range.min==null||Number.isFinite(range.min))&&(range.max==null||Number.isFinite(range.max))&&
+					(range.min==null||range.max==null||range.min<=range.max);
+				if(!valid||!Number.isFinite(value)||unit!==String(range?.unit||''))
+					dev.push({kind:'functional-attribute-range-evidence-invalid',id,ref,attribute:key,got:actual,expect:range});
+				else if((range.min!=null&&value<range.min)||(range.max!=null&&value>range.max))
+					dev.push({kind:'functional-attribute-out-of-range',id,ref,attribute:key,got:value,expect:range,unit});
+			}
+			const livePins=new Map((component.pins||[]).map(pin=>[String(pin.num),pin]));
+			for(const [number,pinSpec] of Object.entries(spec?.pins||{})){
+				const pin=livePins.get(String(number)),key=`${ref}.${number}`;
+				if(!pin){dev.push({kind:'functional-pin-missing',id,ref,pin:String(number)});continue;}
+				checkedPins.add(key);
+				if(pinSpec?.symbolNames!==undefined&&!semanticValueMatches(pin.name,pinSpec.symbolNames))
+					dev.push({kind:'functional-pin-name-mismatch',id,ref,pin:String(number),got:pin.name||'',expect:pinSpec.symbolNames});
+				const net=String(nets?.[ref]?.[number]??'');
+				if(pinSpec?.nets!==undefined&&!semanticValueMatches(net,pinSpec.nets))
+					dev.push({kind:'functional-pin-net-mismatch',id,ref,pin:String(number),got:net,expect:pinSpec.nets});
+				if(pinSpec?.state==='connected'&&(!net||pin.noConnected===true))
+					dev.push({kind:'functional-pin-expected-connected',id,ref,pin:String(number),net,noConnected:pin.noConnected===true});
+				if(pinSpec?.state==='nc'&&(net||pin.noConnected!==true))
+					dev.push({kind:'functional-pin-expected-nc',id,ref,pin:String(number),net,noConnected:pin.noConnected===true});
+			}
+		}
+		for(const relation of Array.isArray(profile?.relations)?profile.relations:[]){
+			relationCount++;
+			const relationId=String(relation?.id||'').trim()||`${id}:unnamed`;
+			const endpoints=Array.isArray(relation?.endpoints)?relation.endpoints:[];
+			if(endpoints.length!==2){dev.push({kind:'functional-topology-endpoint-count',id:relationId,got:endpoints.length,expect:2});continue;}
+			const resolved=endpoints.map(endpoint=>{
+				const ref=String(endpoint?.ref||''),pin=String(endpoint?.pin??''),component=components.get(ref);
+				return{ref,pin,key:`${ref}.${pin}`,valid:!!component&&!!(component.pins||[]).some(p=>String(p.num)===pin),net:String(nets?.[ref]?.[pin]??'')};
+			});
+			if(resolved.some(endpoint=>!endpoint.valid)){
+				for(const endpoint of resolved.filter(endpoint=>!endpoint.valid&&!missingComponents.has(endpoint.ref)))
+					dev.push({kind:'functional-topology-endpoint-missing',id:relationId,ref:endpoint.ref,pin:endpoint.pin});
+				continue;
+			}
+			const [a,b]=resolved;
+			if(relation.kind!=='not-same-net'&&(!a.net||!b.net)){dev.push({kind:'functional-topology-endpoint-net-missing',id:relationId,endpoints:resolved.map(e=>e.key),nets:resolved.map(e=>e.net)});continue;}
+			if(relation.kind==='same-net'){
+				if(a.net!==b.net)dev.push({kind:'functional-topology-same-net-mismatch',id:relationId,endpoints:[a.key,b.key],nets:[a.net,b.net]});
+			}else if(relation.kind==='different-net'){
+				if(a.net===b.net)dev.push({kind:'functional-topology-unexpected-short',id:relationId,endpoints:[a.key,b.key],net:a.net});
+			}else if(relation.kind==='not-same-net'){
+				if(a.net&&a.net===b.net)dev.push({kind:'functional-topology-unexpected-short',id:relationId,endpoints:[a.key,b.key],net:a.net});
+			}else dev.push({kind:'functional-topology-kind-unknown',id:relationId,got:relation?.kind||''});
+		}
+	}
+	return res('T-FUNCTIONAL',dev,{profiles:declared.length,components:checkedComponents.size,pins:checkedPins.size,relations:relationCount});
+}
+
 const endpointKey = e => `${e.ref}.${e.pin}`;
 const sortedUnique = xs => [...new Set(xs)].sort();
 
 function sourceSignalPolarity(value) {
 	const s=String(value||'').trim();
 	if(/(?:\+|_P|p\d*)$/i.test(s))return'positive';
-	if(/(?:-|_N|n\d*)$/i.test(s))return'negative';
+	if(/(?:-|_N|n\d*|(?:^|_)dm\d*)$/i.test(s))return'negative';
 	return null;
 }
 
 export function checkHighSpeedIntent(model, { nets, profiles, connectorProfiles, requireEvidence = false } = {}) {
 	const declared = Array.isArray(profiles) ? profiles : [];
 	const connectorPins=new Map();
-	for(const profile of Array.isArray(connectorProfiles)?connectorProfiles:[])
+	const connectorRefs=new Set();
+	for(const profile of Array.isArray(connectorProfiles)?connectorProfiles:[]){
+		connectorRefs.add(String(profile?.ref));
 		for(const [pin,spec] of Object.entries(profile?.pins||{}))connectorPins.set(`${profile.ref}.${pin}`,spec);
+	}
 	const dev = [];
 	if (!nets) return res('T-HIGHSPEED', requireEvidence ? [{ kind:'highspeed-netlist-missing' }] : [], { inferredPairs:0, declaredPairs:0 });
+	// A sheet contains only local connectors. Project nets may also terminate on
+	// other sheets, ICs or both sides of a series part. Cross-check these against
+	// a separate, source-cited pin table, never the pair declaration itself.
+	const sourcePins=new Map();
+	for(const profile of declared){
+		if(profile?.sourcePins!==undefined&&!Array.isArray(profile.sourcePins))dev.push({kind:'highspeed-source-table-invalid'});
+	}
+	for(const row of declared.flatMap(p=>Array.isArray(p?.sourcePins)?p.sourcePins:[])){
+		if(!row?.ref||row.pin==null){dev.push({kind:'highspeed-source-pin-invalid'});continue;}
+		const key=endpointKey(row),signal=String(row.sourceSignal||'').trim();
+		if(sourcePins.has(key))dev.push({kind:'highspeed-source-pin-duplicate',endpoint:key});
+		if(!signal||!String(row.source||'').trim()||!sourceSignalPolarity(signal))
+			dev.push({kind:'highspeed-source-pin-invalid',endpoint:key,sourceSignal:signal});
+		if(!Object.hasOwn(nets[row.ref]||{},row.pin))dev.push({kind:'highspeed-source-pin-unknown',endpoint:key});
+		const local=connectorPins.get(key);
+		if(local&&sourceSignalPolarity(local.sourceSignal)!==sourceSignalPolarity(signal))
+			dev.push({kind:'highspeed-source-pin-conflict',endpoint:key,sourceSignal:signal,connectorSignal:local.sourceSignal});
+		sourcePins.set(key,row);
+	}
+	const referencedPins=new Set();
 	const actual = new Map();
 	for (const [ref, pins] of Object.entries(nets || {})) for (const [pin, net] of Object.entries(pins || {})) {
 		const name=String(net||''); if(!name)continue;
@@ -600,7 +839,8 @@ export function checkHighSpeedIntent(model, { nets, profiles, connectorProfiles,
 	const inferred=[];
 	for(const name of actual.keys()){
 		let negative=null;
-		if(/_P$/i.test(name))negative=name.replace(/_P$/i,m=>m[0]==='p'?'_n':'_N');
+		if(/(?:^|_)DP$/i.test(name))negative=name.slice(0,-1)+(name.endsWith('p')?'m':'M');
+		else if(/_P$/i.test(name))negative=name.slice(0,-1)+(name.endsWith('p')?'n':'N');
 		else if(/\+$/.test(name))negative=name.slice(0,-1)+'-';
 		if(negative&&actual.has(negative))inferred.push({positive:name,negative});
 	}
@@ -621,8 +861,11 @@ export function checkHighSpeedIntent(model, { nets, profiles, connectorProfiles,
 		for(const [polarity,net] of [['positive',positive],['negative',negative]]){
 			const expected=Array.isArray(pair?.endpoints?.[polarity])?pair.endpoints[polarity]:[];
 			if(!expected.length){dev.push({kind:'highspeed-endpoints-missing',id,net,polarity});continue;}
-			for(const endpoint of expected)if(connectorPins.size){
-				const key=endpointKey(endpoint),spec=connectorPins.get(key),sourceSignal=String(spec?.sourceSignal||'').trim();
+			for(const endpoint of expected)if(connectorPins.size||sourcePins.size||profile?.sourcePins!==undefined){
+				const key=endpointKey(endpoint);
+				referencedPins.add(key);
+				const spec=connectorRefs.has(String(endpoint.ref))?connectorPins.get(key):sourcePins.get(key);
+				const sourceSignal=String(spec?.sourceSignal||'').trim();
 				if(!spec||!sourceSignal)dev.push({kind:'highspeed-endpoint-source-semantic-missing',id,net,polarity,endpoint:key});
 				else if(sourceSignalPolarity(sourceSignal)!==polarity)dev.push({kind:'highspeed-endpoint-source-polarity-mismatch',id,net,polarity,endpoint:key,sourceSignal});
 			}
@@ -630,6 +873,8 @@ export function checkHighSpeedIntent(model, { nets, profiles, connectorProfiles,
 			if(got.join('\0')!==want.join('\0'))dev.push({kind:'highspeed-endpoints-mismatch',id,net,polarity,got,expect:want});
 		}
 	}
+	for(const key of sourcePins.keys())if(!referencedPins.has(key))
+		dev.push({kind:'highspeed-source-pin-unassigned',endpoint:key});
 	for(const pair of inferred)if(!seen.has(`${pair.positive}\0${pair.negative}`))
 		dev.push({kind:'highspeed-pair-uncovered',positive:pair.positive,negative:pair.negative});
 	return res('T-HIGHSPEED',dev,{inferredPairs:inferred.length,declaredPairs:pairs.length,profiles:declared.length});
@@ -650,10 +895,12 @@ export function checkAnnotPlace(model) {
 		}
 		const bb = c.bbox, bcx = (bb.minX + bb.maxX) / 2, bcy = (bb.minY + bb.maxY) / 2;
 		const horiz = Math.abs((pins[0].x ?? 0) - (pins[1].x ?? 0)) >= Math.abs((pins[0].y ?? 0) - (pins[1].y ?? 0));
-		const labs = (c.attrs || []).filter(a => (a.key === 'Designator' || a.key === 'Name') && a.valueVisible && Number.isFinite(a.x));
+		const labs = (c.attrs || []).filter(a => a.valueVisible && Number.isFinite(a.x));
 		const perp = a => horiz ? a.y - bcy : a.x - bcx;
 		const inside = a => a.x >= bb.minX && a.x <= bb.maxX && a.y >= bb.minY && a.y <= bb.maxY;
-		const d = labs.find(a => a.key === 'Designator'), n = labs.find(a => a.key === 'Name');
+		const d = labs.find(a => a.key === 'Designator');
+		const n = labs.find(a => a.key === 'Name') || labs.find(a => a.key === 'Value') ||
+			labs.find(a => a.key !== 'Designator' && String(a.value || '').trim());
 		const isPassive = /^[RCL]\d/.test(c.designator || '');
 		for (const a of labs) {
 			total++;
@@ -686,7 +933,7 @@ export function checkAnnotPlace(model) {
 	return res('T-ANNOT-PLACE', dev, { outsidePct, sameSidePct, far: far.length, sep: sep.length, n: total });
 }
 
-export function checkAnnotSide(model) {
+export function checkAnnotSide(model, {nets} = {}) {
 	const rendered=a=>a?.valueVisible&&a.bbox&&a.bbox.maxX>a.bbox.minX&&a.bbox.maxY>a.bbox.minY;
 	const sides=(box,body)=>{
 		const out=[];
@@ -709,7 +956,9 @@ export function checkAnnotSide(model) {
 		if(!designatorSides.some(s=>valueSides.includes(s)))dev.push({kind:'annotation-side-mismatch',designator:c.designator,
 			designatorSides,valueSides,designatorBox:{...designator.bbox},valueBox:{...value.bbox}});
 	}
-	return res('T-ANNOT-SIDE',dev,{checked,mismatched:dev.length,pct:checked?+((checked-dev.length)/checked*100).toFixed(0):100});
+	const mismatched=dev.length;
+	dev.push(...parallelAnnotationFindings(model,{nets,classify:classOfNet,tolerance:tokenById('T-GRID').value.grid}));
+	return res('T-ANNOT-SIDE',dev,{checked,mismatched,parallelBanks:dev.length-mismatched,pct:checked?+((checked-mismatched)/checked*100).toFixed(0):100});
 }
 
 export function checkRegionCoverage(model,{moduleRegions,cellRegions,requireEvidence=false}={}){
@@ -763,7 +1012,7 @@ export function checkAnnotFull(model) {
 export function checkLabelAlign(model) {
 	const v = tokenById('T-LABEL-ALIGN').value;
 	const labs = (model.netflags || []).filter(f => f.kind === 'sig');
-	const dev = [], geometrySide = new Map();
+	const dev = signalNameLeafFindings(model), geometrySide = new Map();
 	const X = f => f.textX ?? f.x, Y = f => f.textY ?? f.y;
 	const groupOf = id => String(id || '').replace(/#\d*$/, '');
 	const segs = [];
@@ -791,7 +1040,10 @@ export function checkLabelAlign(model) {
 		const own = f.wireId ? segs.filter(s=>s.group===f.wireId) : segs.filter(s=>!f.net||!s.net||s.net===f.net);
 		const incident = own.map(s=>({s,other:endpoint(f,s)})).filter(x=>x.other);
 		const horizontal = incident.filter(x=>near(x.s.line[1],x.s.line[3]));
-		if (model._labelCoverage && (incident.length!==1 || horizontal.length!==1)) {
+		// A real WIRE NET attribute may name an existing junction or elbow.
+		// Unlike a standalone flag, it does not need a manufactured free leaf.
+		const localName=f.wireId&&new Set(signalNameGeometry(model,f).terminals.map(p=>p.ref)).size>=2;
+		if (model._labelCoverage && horizontal.length!==1 && !(localName&&incident.length>0)) {
 			dev.push({kind:incident.length?'label-anchor-not-free-horizontal-end':'label-anchor-off-wire',net:f.net,
 				at:[X(f),Y(f)],incident:incident.length,horizontalEnds:horizontal.length});
 			continue;
@@ -836,6 +1088,23 @@ export function checkLabelAlign(model) {
 export function checkFlagAlign(model) {
 	const tol = tokenById('T-FLAG-ALIGN').value.axisTolerance;
 	const flags = (model.netflags || []).filter(f => Number.isFinite(f.x ?? f.textX) && Number.isFinite(f.y ?? f.textY));
+	// A source NET belongs to the nearest numbered terminal on its actual wire
+	// graph. A long support path must not make every label an endpoint of every
+	// upstream component. Equal global names are never ownership evidence.
+	const signalOwners=new Map(),signalSides=new Map();
+	for(const f of flags.filter(f=>f.kind==='sig'&&f.wireId)){
+		const start={x:f.x??f.textX,y:f.y??f.textY},paths=[];
+		for(const c of model.components||[])for(const p of c.pins||[]){
+			const path=shortestWirePath(model,f.wireId,start,p);
+			if(path)paths.push({component:c.id||c.designator,distance:path.length});
+		}
+		if(paths.length){const closest=Math.min(...paths.map(p=>p.distance));
+			signalOwners.set(f,new Set(paths.filter(p=>Math.abs(p.distance-closest)<1e-6).map(p=>p.component)));}
+		const ends=(model.wires||[]).filter(w=>String(w.id||'').replace(/#\d+$/,'')===f.wireId&&Math.abs(w.line[1]-w.line[3])<1e-6)
+			.flatMap(w=>Math.abs(w.line[0]-start.x)<1e-6&&Math.abs(w.line[1]-start.y)<1e-6?[w.line[2]]:
+				Math.abs(w.line[2]-start.x)<1e-6&&Math.abs(w.line[3]-start.y)<1e-6?[w.line[0]]:[]);
+		if(ends.length===1&&Math.abs(ends[0]-start.x)>1e-6)signalSides.set(f,ends[0]>start.x?'left':'right');
+	}
 	const wires = [];
 	for (const w of model.wires || []) {
 		const L = w.line || [];
@@ -881,8 +1150,10 @@ export function checkFlagAlign(model) {
 	for (const c of model.components || []) {
 		if(!c.bbox)continue;
 		const roots=new Set((c.pins||[]).filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)).map(p=>find(key(p.x,p.y))));
-		const linked=flags.filter(f=>roots.has(find(key(f.x??f.textX,f.y??f.textY))));
+		const linked=flags.filter(f=>roots.has(find(key(f.x??f.textX,f.y??f.textY)))&&
+			(!signalOwners.has(f)||signalOwners.get(f).has(c.id||c.designator)));
 		const sideOf=f=>{
+			if(signalSides.has(f))return signalSides.get(f);
 			const x=f.x??f.textX,y=f.y??f.textY,b=c.bbox;
 			const distance={left:b.minX-x,right:x-b.maxX,bottom:b.minY-y,top:y-b.maxY};
 			return Object.entries(distance).filter(([,v])=>v>=-1).sort((a,b)=>b[1]-a[1])[0]?.[0]||null;
@@ -924,7 +1195,7 @@ export function checkDrc(drc = {}) {
 // 电源符号必须落在【视觉上方】(model y > 件中心)、地符号【视觉下方】(model y < 件中心)。反了=器件上下颠倒。
 // 由几何独立判定(不信引擎自报):对每个 2 脚件,取其 x 邻近、y 跨度内的电源/地 netflag,
 // 视觉上方的须 power、下方的须 ground;违反则 ✗。这正是用户肉眼看到的"电源/地符号反了"。
-function classOfNet(net) {
+export function classOfNet(net) {
 	const n = String(net || '');
 	if (/(^|[_\-./])(a|d|p)?gnd\d*([_\-./]|$)|(^|[_\-./])v(ss|ee)\d*([_\-./]|$)/i.test(n)) return 'ground';
 	// Control/status nets often include the rail they describe (PG_3V3,
@@ -962,7 +1233,16 @@ export function checkFlagOrient(model) {
 		if(classOfNet(f.net)==='power'&&f.nameVisible!==false&&Number.isFinite(rotation)&&((rotation%180)+180)%180!==0)
 			dev.push({kind:'power-flag-name-not-horizontal',id:f.id||null,net:f.net||'',at:[f.x??f.textX,f.y??f.textY],rotation});
 		const pose=((Number(f.rotation)||0)%360+360)%360,fy=f.y??f.textY;
+		const nameGeometry=flagNameGeometry(f);
+		if(classOfNet(f.net)==='power'&&f.nameVisible!==false&&nameGeometry&&nameGeometry.gap>v.maxNameGap+1e-6)
+			dev.push({kind:'power-flag-name-detached',id:f.id||null,net:f.net||'',at:[f.x??f.textX,fy],
+				side:nameGeometry.side,gap:+nameGeometry.gap.toFixed(2),maxGap:v.maxNameGap,bodyBox:f.bbox,nameBox:f.nameBox});
+		if(classOfNet(f.net)==='ground'&&f.id&&pose===180)
+			dev.push({kind:'ground-flag-points-upward',id:f.id,net:f.net||'',at:[f.x??f.textX,fy],
+				pose,bodyBox:f.bbox,required:'downward or outward side-entry'});
 		if(classOfNet(f.net)==='power'&&f.nameVisible!==false&&pose===0&&f.nameBox&&f.nameBox.minY<fy-1e-6)
+			dev.push({kind:'power-flag-name-not-outward',id:f.id||null,net:f.net||'',at:[f.x??f.textX,fy],nameBox:f.nameBox});
+		if(classOfNet(f.net)==='power'&&f.nameVisible!==false&&pose===180&&f.nameBox&&f.nameBox.maxY>fy+1e-6)
 			dev.push({kind:'power-flag-name-not-outward',id:f.id||null,net:f.net||'',at:[f.x??f.textX,fy],nameBox:f.nameBox});
 		if(classOfNet(f.net)==='power'&&f.nameVisible!==false&&(pose===90||pose===270)&&f.nameBox){
 			const centerY=(f.nameBox.minY+f.nameBox.maxY)/2,offset=centerY-fy;
@@ -1051,14 +1331,14 @@ export function checkAdjacency(model, opts = {}) {
 		if ((c.pins || []).length < 3 && !switchAnchor) continue;
 		const m = nets[c.designator] || {};
 		const role = /^(J|P|CN|CON)\d/i.test(c.designator || '') ? 'connector' : switchAnchor ? 'switch' : 'device';
-		for (const p of c.pins) { const net = m[p.num]; if (net) anchorPins.push({ des: c.designator, role, net, x: p.x, y: p.y }); }
+		for (const p of c.pins) { const net = m[p.num]; if (net) anchorPins.push({ des: c.designator, role, net, num:p.num, x: p.x, y: p.y }); }
 	}
 	// A regulator feedback divider is a local three-endpoint topology: one
 	// multi-pin device input plus two resistor ends, whose opposite ends go to
 	// power and ground. Two real signal labels may replace the long physical
 	// feedback return when they terminate separate wire components. This avoids
 	// routing back through the device fanout without relying on a specific net.
-	const labelledDividerNets = new Set();
+	const labelledDividerNets = new Set(), brokenDividerNets=new Set(), dividerFindings=[];
 	for (const net of new Set(anchorPins.filter(p => p.role === 'device').map(p => p.net))) {
 		const supports = [];
 		for (const c of model.components || []) {
@@ -1066,12 +1346,29 @@ export function checkAdjacency(model, opts = {}) {
 			const mapped = nets[c.designator] || {}, hit = c.pins.find(p => mapped[p.num] === net);
 			if (!hit) continue;
 			const other = c.pins.find(p => p !== hit);
-			supports.push(classOfNet(mapped[other.num] || ''));
+			supports.push({c,hit,other,railClass:classOfNet(mapped[other.num] || '')});
 		}
-		if (!supports.includes('power') || !supports.includes('ground')) continue;
-		const roots = new Set((model.netflags || []).filter(f => (f.kind || classOfNet(f.net)) === 'sig' && f.net === net)
+		if (!supports.some(s=>s.railClass==='power') || !supports.some(s=>s.railClass==='ground')) continue;
+		const owners=anchorPins.filter(p=>p.role==='device'&&p.net===net);
+		if(supports.length===2&&owners.length===1){
+			const junctions=supports.map(s=>comp(s.hit.x,s.hit.y));
+			if(!junctions[0]||junctions[0]!==junctions[1]){
+				brokenDividerNets.add(net);
+				dividerFindings.push({kind:'divider-junction-not-direct',net,component:owners[0].des,
+					refs:supports.map(s=>s.c.designator),pins:supports.map(s=>({designator:s.c.designator,pin:String(s.hit.num),railPin:String(s.other.num),railClass:s.railClass,at:[s.hit.x,s.hit.y]})),
+					at:[owners[0].x,owners[0].y],required:'one physical local divider junction'});
+			}
+		}
+		const labels=(model.netflags || []).filter(f => (f.kind || classOfNet(f.net)) === 'sig' && f.net === net);
+		const roots = new Set(labels
 			.map(f => comp(f.x ?? f.textX, f.y ?? f.textY)).filter(Boolean));
-		if (roots.size >= 2) labelledDividerNets.add(net);
+		if (roots.size >= 2&&!brokenDividerNets.has(net)) labelledDividerNets.add(net);
+		if(supports.length===2&&owners.length===1&&roots.size===2&&!brokenDividerNets.has(net)){
+			const returnPins=anchorPins.filter(p=>p.des===owners[0].des&&classOfNet(p.net)==='ground');
+			const ownedReturns=(model.netflags||[]).filter(f=>classOfNet(f.net||'')==='ground'&&returnPins.some(p=>comp(p.x,p.y)&&comp(p.x,p.y)===comp(f.x??f.textX,f.y??f.textY)));
+			const gap=measureLocalDividerGap(model,{net,owner:owners[0],refs:supports.map(s=>s.c.designator),labels,maxGap:TH.pull,ownedReturns});
+			if(gap)dividerFindings.push(gap);
+		}
 	}
 	const capFarads = value => {
 		const m = String(value || '').trim().match(/^([0-9]*\.?[0-9]+)\s*([pnumµ]?)(?:f)?$/i);
@@ -1097,7 +1394,106 @@ export function checkAdjacency(model, opts = {}) {
 		items.push({ c, isDecap, isBulk, hasConnector, targetNet: targetPin.net, th,
 			cx, cy, tpx: targetPin.p.x, tpy: targetPin.p.y, pc: comp(targetPin.p.x, targetPin.p.y) });
 	}
-	const dev = []; let checked = 0;
+	const outputCells=inferLowSideOutputCells(model,{nets,classify:classOfNet});
+	const feedCells=inferSeriesFeedCells(model,{nets,classify:classOfNet});
+	const local=passiveSupportFindings(model,{nets,cellRegions:opts.cellRegions??model.cellRegions,classify:classOfNet},comp);
+	const dev = [...local.dev,...dividerFindings,...outputCellNameFindings(outputCells),...seriesFeedFindings(feedCells),...bankSupplyFindings(model,{nets,classify:classOfNet}),...resonatorCompactFindings(model,{nets,classify:classOfNet}),...resonatorServiceSideFindings(model,{nets,classify:classOfNet}),...supportBridgeCompactFindings(model,{nets,classify:classOfNet}),...inputReturnFindings(model,{nets,classify:classOfNet})]; let checked = local.checked+outputCells.length+feedCells.length;
+	// Supply shunts have a definite top-to-bottom role even when the ground
+	// flag is beyond the old near-pin flag association radius.
+	for(const c of model.components||[]){
+		if(!/^C\d/i.test(String(c.designator||''))||c.pins?.length!==2)continue;
+		const mapped=nets[c.designator]||{},ground=c.pins.find(p=>classOfNet(mapped[p.num]||'')==='ground'),
+			power=c.pins.find(p=>classOfNet(mapped[p.num]||'')==='power');
+		if(ground&&power&&Math.abs(ground.x-power.x)<1e-6&&ground.y>power.y+1e-6)
+			dev.push({kind:'supply-shunt-wrong-side',designator:c.designator,groundPin:String(ground.num),powerPin:String(power.num),
+				pins:[{pin:String(ground.num),net:mapped[ground.num],at:[ground.x,ground.y]},{pin:String(power.num),net:mapped[power.num],at:[power.x,power.y]}],
+				bbox:c.bbox,expected:'supply above return'});
+		if(ground&&power&&Math.abs(ground.y-power.y)<1e-6)
+			dev.push({kind:'supply-shunt-horizontal',designator:c.designator,groundPin:String(ground.num),powerPin:String(power.num),
+				pins:[{pin:String(ground.num),net:mapped[ground.num],at:[ground.x,ground.y]},{pin:String(power.num),net:mapped[power.num],at:[power.x,power.y]}],
+				bbox:c.bbox,expected:'vertical supply above return'});
+	}
+	// Passive resonators have two complementary signal ends and optional case
+	// returns. They remain support parts even when their package has four pins;
+	// treating every >=3-pin symbol as an anchor used to skip both remote ends.
+	for(const c of model.components||[]){
+		if(!/^[XY]\d/i.test(String(c.designator||''))||!c.bbox)continue;
+		const mapped=nets[c.designator]||{},ends=(c.pins||[]).filter(p=>mapped[p.num]&&classOfNet(mapped[p.num])==='sig');
+		if(ends.length!==2||mapped[ends[0].num]===mapped[ends[1].num]||
+			(c.pins||[]).some(p=>!mapped[p.num]||!['sig','ground'].includes(classOfNet(mapped[p.num]))))continue;
+		const owners=(model.components||[]).filter(o=>o!==c&&/^(U|IC)\d/i.test(String(o.designator||''))&&
+			ends.every(e=>(o.pins||[]).filter(p=>(nets[o.designator]||{})[p.num]===mapped[e.num]).length===1));
+		if(owners.length!==1)continue;
+		checked++;const owner=owners[0];
+		const pins=ends.map(p=>{const served=owner.pins.find(q=>(nets[owner.designator]||{})[q.num]===mapped[p.num]);
+			const pc=comp(p.x,p.y);return {pin:String(p.num),net:mapped[p.num],at:[p.x,p.y],servedPin:String(served.num),servedAt:[served.x,served.y],
+				direct:!!pc&&pc===comp(served.x,served.y),dist:Math.round(Math.hypot((c.bbox.minX+c.bbox.maxX)/2-served.x,(c.bbox.minY+c.bbox.maxY)/2-served.y))};});
+		if(pins.some(p=>!p.direct||p.dist>TH.pull))dev.push({kind:pins.some(p=>!p.direct)?'local-resonator-not-direct':'local-resonator-too-far',
+			designator:c.designator,component:owner.designator,pins,at:[c.x??(c.bbox.minX+c.bbox.maxX)/2,c.y??(c.bbox.minY+c.bbox.maxY)/2],bbox:c.bbox,th:TH.pull});
+		else {
+			const row=Math.min(...ends.map(p=>p.y));
+			const labels=(model.netflags||[]).filter(f=>f.kind==='sig'&&pins.some(p=>p.net===f.net&&comp(...p.at)===comp(f.x??f.textX,f.y??f.textY)));
+			const tails=labels.filter(f=>(f.y??f.textY)<row-1e-6);
+			if(tails.length)dev.push({kind:'local-resonator-label-tail',designator:c.designator,component:owner.designator,
+				pins,expectedRow:row,labels:tails.map(f=>({net:f.net,wireId:f.wireId,at:[f.x??f.textX,f.y??f.textY],bbox:f.bbox})),
+				required:'name local signal graphs on the resonator terminal row, without lower presentation tails'});
+			const offRows=labels.filter(f=>!tails.includes(f)&&!pins.filter(p=>p.net===f.net).some(p=>
+				[p.at[1],p.servedAt[1]].some(y=>Math.abs((f.y??f.textY)-y)<1e-6)));
+			if(offRows.length)dev.push({kind:'local-resonator-name-off-terminal',designator:c.designator,component:owner.designator,pins,
+				labels:offRows.map(f=>({net:f.net,wireId:f.wireId,at:[f.x??f.textX,f.y??f.textY],bbox:f.bbox,
+					expectedRows:pins.filter(p=>p.net===f.net).flatMap(p=>[p.at[1],p.servedAt[1]])})),
+				required:'name each local resonator graph on one of its own numbered terminal rows'});
+		}
+	}
+	// A ground shunt at a proven device-to-inductor switching junction is
+	// local support. Matching labels cannot replace its physical branch.
+	for(const c of model.components||[]){
+		if(!/^D\d/i.test(String(c.designator||''))||(c.pins||[]).length!==2||!c.bbox)continue;
+		const mapped=nets[c.designator]||{},signal=c.pins.find(p=>classOfNet(mapped[p.num]||'')==='sig'),
+			ground=c.pins.find(p=>classOfNet(mapped[p.num]||'')==='ground');
+		if(!signal||!ground)continue;
+		const net=mapped[signal.num],owners=anchorPins.filter(p=>p.role==='device'&&p.net===net);
+		if(owners.length!==1)continue;
+		const owner=owners[0],oc=comp(owner.x,owner.y);
+		const series=(model.components||[]).filter(l=>/^L\d/i.test(String(l.designator||''))&&(l.pins||[]).length===2&&l.pins.some(p=>
+			(nets[l.designator]||{})[p.num]===net&&oc&&comp(p.x,p.y)===oc)&&l.pins.some(p=>classOfNet((nets[l.designator]||{})[p.num]||'')==='power'));
+		if(series.length!==1)continue;
+		checked++;
+		const pc=comp(signal.x,signal.y),distance=Math.hypot((c.bbox.minX+c.bbox.maxX)/2-owner.x,(c.bbox.minY+c.bbox.maxY)/2-owner.y);
+		if(!pc||pc!==oc||distance>TH.pull)dev.push({kind:!pc||pc!==oc?'local-clamp-not-direct':'local-clamp-too-far',
+			designator:c.designator,pin:String(signal.num),railPin:String(ground.num),net,component:owner.des,
+			servedAt:[owner.x,owner.y],series:series[0].designator,at:[signal.x,signal.y],bbox:c.bbox,dist:Math.round(distance),th:TH.pull});
+	}
+	// A capacitor bridging two signal pins of the same device is local support
+	// (for example a compensation/bootstrap branch). Once either end proves
+	// that physical owner, BOTH ends must be directly wired to its served pin.
+	// Checking only the first signal end silently accepts a labelled remote end.
+	const localBridgeCaps=new Set();
+	for(const c of model.components||[]){
+		if(!/^C\d/i.test(String(c.designator||''))||(c.pins||[]).length!==2||!c.bbox)continue;
+		const mapped=nets[c.designator]||{},ends=c.pins.map(p=>({pin:p,net:mapped[p.num],pc:comp(p.x,p.y)}));
+		if(ends.some(e=>!e.net||classOfNet(e.net)!=='sig')||ends[0].net===ends[1].net)continue;
+		const owners=(model.components||[]).filter(a=>(a.pins||[]).length>=3&&ends.every(e=>(a.pins||[]).some(p=>(nets[a.designator]||{})[p.num]===e.net))&&
+			ends.some(e=>e.pc&&(a.pins||[]).some(p=>(nets[a.designator]||{})[p.num]===e.net&&comp(p.x,p.y)===e.pc)));
+		if(owners.length!==1)continue; // shared electrical intent is not a unique physical owner
+		localBridgeCaps.add(c.designator);checked++;
+		const owner=owners[0],cx=(c.bbox.minX+c.bbox.maxX)/2,cy=(c.bbox.minY+c.bbox.maxY)/2;
+		for(const e of ends){
+			const pins=owner.pins.filter(p=>(nets[owner.designator]||{})[p.num]===e.net);
+			const direct=pins.filter(p=>e.pc&&comp(p.x,p.y)===e.pc);
+			const distance=Math.min(...(direct.length?direct:pins).map(p=>Math.hypot(cx-p.x,cy-p.y)));
+			if(!direct.length||distance>TH.decap)dev.push({kind:!direct.length?'local-support-bridge-not-direct':'local-support-bridge-too-far',
+				designator:c.designator,pin:String(e.pin.num),net:e.net,component:owner.designator,
+				servedPins:pins.map(p=>String(p.num)),at:[e.pin.x,e.pin.y],bbox:c.bbox,dist:Math.round(distance),th:TH.decap});
+			else if(direct.length===1&&[0,180].includes(direct[0].rot)&&c.pins.every(p=>[0,180].includes(p.rot))){
+				const label=(model.netflags||[]).filter(f=>f.kind==='sig'&&f.net===e.net&&comp(f.x??f.textX,f.y??f.textY)===e.pc);
+				for(const f of label)if(![direct[0].y,e.pin.y].some(y=>Math.abs(y-(f.y??f.textY))<1e-6))
+					dev.push({kind:'local-support-name-tail',designator:c.designator,component:owner.designator,pin:String(e.pin.num),net:e.net,
+						wireId:f.wireId,at:[f.x??f.textX,f.y??f.textY],bbox:f.bbox,servedPin:String(direct[0].num),servedAt:[direct[0].x,direct[0].y],
+						expectedRows:[direct[0].y,e.pin.y],required:'name the local bridge graph on a serviced terminal row'});
+			}
+		}
+	}
 	// A converter output capacitor is often on the far side of a series L/R.
 	// Recognize that generic physical chain only when the support part's other
 	// pin is itself directly wired to a real device pin; a pair of matching net
@@ -1147,8 +1543,43 @@ export function checkAdjacency(model, opts = {}) {
 	}
 	for (let i = 0; i < items.length; i++) {
 		const it = items[i], f = info[i];
+		if(brokenDividerNets.has(it.targetNet))continue;
+		if(localBridgeCaps.has(it.c.designator))continue;
 		if (!f.anyPin) continue;                        /* 该网无 IC 脚(连接器等)→跳 */
 		checked++;
+		// Visual Y increases upward. A vertical bias resistor must put its
+		// rail terminal outward: supply above the signal, return below it.
+		// Infer the bias role from topology before inspecting orientation. A
+		// horizontal pull-up is not exempt from the conventional bias grammar.
+		if (/^R\d/i.test(String(it.c.designator||''))) {
+			const mapped=nets[it.c.designator]||{},pins=it.c.pins||[];
+			const signal=pins.find(p=>mapped[p.num]===it.targetNet);
+			const rail=pins.find(p=>p!==signal&&['power','ground'].includes(classOfNet(mapped[p.num]||'')));
+			if(signal&&rail){
+				const railClass=classOfNet(mapped[rail.num]);
+				// A sole resistor feeding one input from a supply may be a series
+				// current limiter, not a pull-up. Require another signal path before
+				// assigning the pull-up role; rail ties alone cannot prove that intent.
+				const hasSignalPath=anchorPins.filter(p=>p.net===it.targetNet).length>1||(model.components||[]).some(c=>
+					c!==it.c&&(c.pins||[]).length===2&&(c.pins||[]).some(p=>(nets[c.designator]||{})[p.num]===it.targetNet)&&
+					(c.pins||[]).some(p=>{const n=(nets[c.designator]||{})[p.num];return n&&n!==it.targetNet&&classOfNet(n)==='sig';}));
+				if(hasSignalPath&&Math.abs(signal.y-rail.y)<1e-6){
+					const served=anchorPins.filter(p=>p.net===it.targetNet&&it.pc&&comp(p.x,p.y)===it.pc);
+					dev.push({kind:'pull-bias-horizontal',designator:it.c.designator,net:it.targetNet,railClass,
+						signalPin:String(signal.num),railPin:String(rail.num),at:[signal.x,signal.y],railAt:[rail.x,rail.y],
+						bbox:it.c.bbox,expected:railClass==='ground'?'vertical-below-signal':'vertical-above-signal',
+						served:served.map(p=>({designator:p.des,at:[p.x,p.y]}))});
+				}
+				if((railClass==='ground'&&rail.y>signal.y)||(railClass==='power'&&hasSignalPath&&rail.y<signal.y)){
+					const served=anchorPins.filter(p=>p.net===it.targetNet&&it.pc&&comp(p.x,p.y)===it.pc);
+					const axes=[...new Set(served.map(p=>Math.round(p.y*1e6)/1e6))];
+					dev.push({kind:'pull-bias-wrong-side',designator:it.c.designator,net:it.targetNet,railClass,
+						signalPin:String(signal.num),railPin:String(rail.num),at:[signal.x,signal.y],
+						bbox:it.c.bbox,expected:railClass==='ground'?'below-signal':'above-signal',
+						axis:axes.length===1?axes[0]:null,served:served.map(p=>({designator:p.des,at:[p.x,p.y]}))});
+				}
+			}
+		}
 		if (f.bestConn === Infinity && !f.labelledDivider) dev.push({ kind: 'not-direct', designator: it.c.designator, net: it.targetNet, dist: Math.round(f.bestAny), th: it.th });
 		else if (!f.hugs) dev.push({ kind: 'too-far', designator: it.c.designator, net: it.targetNet, dist: Math.round(f.bestConn), th: it.th });
 	}
@@ -1185,8 +1616,36 @@ export function auditTokenCoverage(results, tokens = TOKENS) {
 // the source of the footprint currently bound in EasyEDA.  The public engine
 // knows only generic refs and evidence contracts; circuit values stay in the
 // caller-owned runtime evidence.
+function checkParallelReview(component, profile, nets, deviations) {
+	if (!profile || !Object.hasOwn(profile, 'parallelReview')) return;
+	const ref = component.designator, review = profile.parallelReview;
+	const issue = (kind, details = {}) => deviations.push({kind, ref, x:component.x, y:component.y, ...details});
+	const pair = pins => Array.isArray(pins) && pins.length === 2 && pins[0] !== pins[1]
+		&& pins.every(n => typeof n === 'string' && n.trim() && n !== '-');
+	const members = review?.members;
+	if (passiveKind(component) !== 'capacitor' || !pair(review?.nets) || !Array.isArray(members)
+		|| !members.includes(ref) || members.some(m => typeof m !== 'string' || !m.trim())
+		|| new Set(members).size !== members.length || typeof review.value !== 'string' || !review.value.trim()) {
+		issue('passive-parallel-review-invalid');
+		return;
+	}
+	const value = (component.attrs || []).find(a => a.key === 'Value')?.value ?? component.value;
+	if (value !== review.value) issue('passive-reviewed-value-changed', {expected:review.value, actual:value});
+	if (!nets?.[ref]) return issue('passive-parallel-netlist-missing');
+	const samePair = pins => pair(pins) && pins.every(n => review.nets.includes(n));
+	const pins = Object.values(nets[ref]);
+	if (!samePair(pins)) return issue('passive-reviewed-nets-changed', {expected:review.nets, actual:pins});
+	// The netlist spans all pages. Include remote bypass parts even when their
+	// high-frequency contribution is excluded from the local ripple calculation.
+	const actual = Object.keys(nets).filter(designator => passiveKind({designator}) === 'capacitor'
+		&& samePair(Object.values(nets[designator] || {})));
+	const missing = actual.filter(m => !members.includes(m)).sort();
+	const stale = members.filter(m => !actual.includes(m)).sort();
+	if (missing.length || stale.length) issue('passive-parallel-review-mismatch', {nets:review.nets, missing, stale});
+}
+
 export function checkPassiveFootprints(model, {
-	profiles = [], footprintSources = [], requireEvidence = false, requireLiveFootprintEvidence = false,
+	profiles = [], footprintSources = [], nets, requireEvidence = false, requireLiveFootprintEvidence = false,
 } = {}) {
 	const passives = (model.components || []).filter(passiveKind);
 	if (!passives.length) return res('T-PASSIVE', [], { checked: 0, profiles: profiles.length, footprintSources: footprintSources.length });
@@ -1212,11 +1671,22 @@ export function checkPassiveFootprints(model, {
 		const ref = String(component.designator || '');
 		const profile = byRef.get(ref);
 		if (!profile) deviations.push({ kind: 'passive-electrical-profile-missing', ref });
+		checkParallelReview(component, profile, nets, deviations);
 		const source = String(profile?.source || profile?.basis || '').trim();
 		const note = String(profile?.note || profile?.rationale || '').trim();
 		if (profile && requireEvidence && (!source || !note)) deviations.push({ kind: 'passive-electrical-basis-incomplete', ref });
 		const footprintUuid = String((component.attrs || []).find(a => a.key === 'Footprint')?.value || '').trim();
 		const expectedUuid = String(profile?.footprintUuid || '').trim();
+		if(profile?.requireExplicitBindings===true)for(const key of ['Device','Footprint']){
+			const field=model._sourceBindings?.[component.id]?.[key];
+			const resolved=component.attrs?.find(a=>a.key===key)?.value;
+			if(!field?.value||field.value!==resolved)deviations.push({kind:'passive-explicit-binding-mismatch',ref,key,id:field?.id,x:component.x,y:component.y,expected:resolved,actual:field?.value});
+		}
+		for(const [key,expected] of Object.entries(profile?.requiredAttributes || {})){
+			const actual=(component.attrs || []).find(a=>a.key===key)?.value;
+			if(!String(expected??'').trim()||actual!==expected)
+				deviations.push({kind:'passive-catalog-mismatch',ref,x:component.x,y:component.y,key,expected,actual});
+		}
 		if (expectedUuid && expectedUuid !== footprintUuid)
 			deviations.push({ kind: 'passive-footprint-binding-mismatch', ref, expected: expectedUuid, actual: footprintUuid });
 		const live = sourceByUuid.get(footprintUuid);
@@ -1242,21 +1712,22 @@ export function checkPassiveFootprints(model, {
 }
 
 // 三层符合裁判(tier1=DRC底线, tier2=几何项, tier3=视觉占位)。opts.nets 给定(权威网表 pin→net)时启用 T-ADJACENCY。
-export function judgeTokens(model, { drc, nets, moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, passiveFootprintSources, adjacency,
-	sheetBounds, titleBlockKeepout, pageClearance, requirePageEvidence = false, requireConnectorSemanticEvidence = false, requireConnectorTopologyEvidence = false, requireLiveFootprintEvidence = false, requireHighSpeedEvidence = false, requirePassiveEvidence = false, requireNetlistEvidence = false, requireRegionEvidence = false } = {}) {
+export function judgeTokens(model, { drc, nets, moduleRegions, cellRegions, placementExceptions, connectorMountExceptions, connectorSemanticProfiles, connectorFootprintProfiles, connectorTopologyProfiles, functionalTopologyProfiles, highSpeedProfiles, passiveElectricalProfiles, passiveFootprintSources, adjacency,
+	sheetBounds, titleBlockKeepout, pageClearance, requirePageEvidence = false, requireConnectorSemanticEvidence = false, requireConnectorTopologyEvidence = false, requireFunctionalEvidence = false, requireLiveFootprintEvidence = false, requireHighSpeedEvidence = false, requirePassiveEvidence = false, requireNetlistEvidence = false, requireRegionEvidence = false } = {}) {
 	const tier1 = checkDrc(drc);
 	const tier2 = [
 		checkOrtho(model), checkGrid(model), checkNoCross(model), checkNoThru(model), checkNoOverlap(model),
-		checkTextOverlap(model), checkWireThruText(model), checkLabelCrowd(model), checkDensity(model),
+		checkTextOverlap(model), checkWireThruText(model), checkLabelCrowd(model,{nets}), checkDensity(model),
 		checkBodyClearance(model, { exceptions: placementExceptions }),
 		checkPage(model, { sheetBounds, titleBlockKeepout, clearance: pageClearance, moduleRegions, requireEvidence: requirePageEvidence }),
 		checkModuleSpacing(model, { moduleRegions }), checkCellSpacing(model, { cellRegions }),
-		checkConnectorMountingPins(model, { nets, exceptions: connectorMountExceptions }),
+		checkConnectorMountingPins(model, { nets, profiles:connectorSemanticProfiles, exceptions: connectorMountExceptions }),
 		checkConnectorPinSemantics(model, { nets, profiles: connectorSemanticProfiles, footprintProfiles:connectorFootprintProfiles, topologyProfiles:connectorTopologyProfiles, requireEvidence: requireConnectorSemanticEvidence, requireTopologyEvidence:requireConnectorTopologyEvidence, requireLiveFootprintEvidence }),
+		checkFunctionalTopology(model,{nets,profiles:functionalTopologyProfiles,requireEvidence:requireFunctionalEvidence}),
 		checkHighSpeedIntent(model, { nets, profiles: highSpeedProfiles, connectorProfiles: connectorSemanticProfiles, requireEvidence: requireHighSpeedEvidence }),
-		checkPassiveFootprints(model, { profiles: passiveElectricalProfiles, footprintSources: passiveFootprintSources, requireEvidence: requirePassiveEvidence, requireLiveFootprintEvidence }),
-		checkAnnotPlace(model), checkAnnotSide(model), checkAnnotFull(model), checkRegionCoverage(model,{moduleRegions,cellRegions,requireEvidence:requireRegionEvidence}),
-		checkLabelAlign(model), checkFlagAlign(model), checkFlagOrient(model), checkAdjacency(model, { nets, adjacency, requireEvidence:requireNetlistEvidence }),
+		checkPassiveFootprints(model, { profiles: passiveElectricalProfiles, footprintSources: passiveFootprintSources, nets, requireEvidence: requirePassiveEvidence, requireLiveFootprintEvidence }),
+		checkAnnotPlace(model), checkAnnotSide(model,{nets}), checkAnnotFull(model), checkRegionCoverage(model,{moduleRegions,cellRegions,requireEvidence:requireRegionEvidence}),
+		checkLabelAlign(model), checkFlagAlign(model), checkFlagOrient(model), checkAdjacency(model, { nets, adjacency, cellRegions, requireEvidence:requireNetlistEvidence }),
 	];
 	const tier3 = tier3Pending();
 	const coverage = auditTokenCoverage([tier1, ...tier2, ...tier3]);

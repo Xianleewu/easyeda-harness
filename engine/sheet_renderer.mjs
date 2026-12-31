@@ -443,14 +443,15 @@ export function renderSheetOutput(snapshot, outPng = DEFAULT_OUT, opts = {}) {
 	let renderedModuleTitles = 0;
 	let renderedModuleTitleBars = 0;
 	for (const r of moduleRegions) {
+		const regionTitle=String(r.title||r.name||r.id||'');
 		const p = tr.box(r.box);
 		out.push(`<rect x="${p.x.toFixed(2)}" y="${p.y.toFixed(2)}" width="${p.width.toFixed(2)}" height="${p.height.toFixed(2)}" rx="0" fill="#fbfaf4" fill-opacity="0.52" stroke="#6f6f6f" stroke-width="0.9" stroke-dasharray="5 4"/>`);
 		const barH = Math.max(15, Math.min(22, p.height * 0.12));
-		const barW = Math.min(p.width, Math.max(86, String(r.title || '').length * 7.2 + 22));
+		const barW = Math.min(p.width, Math.max(86, regionTitle.length * 7.2 + 22));
 		const barX = p.x;
 		const barY = Math.max(sheetPx.y + 28, p.y - barH - 2);
 		out.push(`<rect x="${barX.toFixed(2)}" y="${barY.toFixed(2)}" width="${barW.toFixed(2)}" height="${barH.toFixed(2)}" fill="#333333" stroke="#333333" stroke-width="0"/>`);
-		pushText(out, textBoxes, { x: barX + 8, y: barY + barH - 5, text: r.title, fontSize: 9.2, weight: '700', fill: '#ffffff', role: 'module-title-bar', module: r.name });
+		pushText(out, textBoxes, { x: barX + 8, y: barY + barH - 5, text: regionTitle, fontSize: 9.2, weight: '700', fill: '#ffffff', role: 'module-title-bar', module: r.name||r.id });
 		renderedModuleTitles++;
 		renderedModuleTitleBars++;
 	}
@@ -470,7 +471,15 @@ export function renderSheetOutput(snapshot, outPng = DEFAULT_OUT, opts = {}) {
 		const y = tr.y(f.y);
 		const color = netColor(f.net);
 		out.push(`<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.5" fill="${color}"/>`);
-		if (isSignalLabelFlag(f)) {
+		const visibleNameBox = f.nameVisible === true ? normalizeBox(f.nameBox) : null;
+		if (visibleNameBox) {
+			const p = tr.box(visibleNameBox);
+			const anchor = f.nameSide === 'left' ? 'end' : 'start';
+			const tx = anchor === 'end' ? p.x + p.width : p.x;
+			pushText(out, textBoxes, { x:tx, y:p.y + p.height - 1, text:f.net, fontSize:8.5,
+				anchor, fill:color, role:'net-label', owner:f.net,
+				box:{minX:p.x,minY:p.y,maxX:p.x+p.width,maxY:p.y+p.height} });
+		} else if (isSignalLabelFlag(f)) {
 			const rot = Number(f.rot ?? f.rotation ?? 0);
 			let tx = x + 5;
 			let ty = y - 4;
@@ -522,10 +531,23 @@ export function renderSheetOutput(snapshot, outPng = DEFAULT_OUT, opts = {}) {
 		const p = tr.box(b);
 		componentPxBoxes.push({ ...pixelBoxFromRect(p), designator: c.designator || '' });
 		out.push(`<rect x="${p.x.toFixed(2)}" y="${p.y.toFixed(2)}" width="${p.width.toFixed(2)}" height="${p.height.toFixed(2)}" fill="#fff8cc" stroke="#b64535" stroke-width="1.05"/>`);
-		pushText(out, textBoxes, { x: p.x + 3, y: p.y + 11, text: c.designator || '', fontSize: 8.5, fill: '#303070', role: 'component-designator', owner: c.designator || '' });
-		const name = String(c.value || c.name || '').slice(0, 18);
-		if (name && p.height > 22 && p.width > 28) {
-			pushText(out, textBoxes, { x: p.x + p.width / 2, y: p.y + p.height / 2 + 3, text: name, fontSize: 7.5, anchor: 'middle', fill: '#555555', role: 'component-value', owner: c.designator || '' });
+		const visibleAttrs=(c.attrs||[]).filter(a=>a?.valueVisible===true&&normalizeBox(a.bbox));
+		const designatorAttr=visibleAttrs.find(a=>a.key==='Designator');
+		const valueAttr=visibleAttrs.find(a=>['Comment','Value','Manufacturer Part','Name'].includes(a.key)&&
+			String(a.value||'').trim()&&!String(a.value||'').includes('={'));
+		const drawAttr=(attr,text,role,fill)=>{
+			const ap=tr.box(normalizeBox(attr.bbox));
+			pushText(out,textBoxes,{x:ap.x,y:ap.y+Math.max(7,ap.height-1),text,fontSize:8.5,fill,role,owner:c.designator||'',
+				box:{minX:ap.x,minY:ap.y,maxX:ap.x+ap.width,maxY:ap.y+ap.height}});
+		};
+		if(designatorAttr)drawAttr(designatorAttr,c.designator||designatorAttr.value,'component-designator','#303070');
+		else pushText(out, textBoxes, { x: p.x + 3, y: p.y + 11, text: c.designator || '', fontSize: 8.5, fill: '#303070', role: 'component-designator', owner: c.designator || '' });
+		if(valueAttr)drawAttr(valueAttr,String(valueAttr.value).slice(0,24),'component-value','#555555');
+		else {
+			const resolved=(c.attrs||[]).find(a=>a.key==='Manufacturer Part'&&String(a.value||'').trim())?.value;
+			const raw=String(c.value||c.name||'');
+			const name=String(raw.includes('={')?(resolved||''):raw).slice(0,18);
+			if(name&&p.height>22&&p.width>28)pushText(out,textBoxes,{x:p.x+p.width/2,y:p.y+p.height/2+3,text:name,fontSize:7.5,anchor:'middle',fill:'#555555',role:'component-value',owner:c.designator||''});
 		}
 		for (const pin of c.pins || []) {
 			if (!finite(pin.x) || !finite(pin.y)) continue;

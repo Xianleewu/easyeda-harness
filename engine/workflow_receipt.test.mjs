@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWorkflowReceipt, verifyWorkflowReceipt, resolveTokenEvidencePath, REQUIRED_RULE_FILES } from './workflow_receipt.mjs';
+import { createWorkflowReceipt, verifyWorkflowReceipt, resolveTokenEvidencePath, REQUIRED_RULE_FILES,EXECUTION_ROOT_FILES } from './workflow_receipt.mjs';
 
 function fixture() {
   const repo = mkdtempSync(path.join(tmpdir(), 'wf-receipt-'));
-  for (const file of REQUIRED_RULE_FILES) {
+  for (const file of [...REQUIRED_RULE_FILES,...EXECUTION_ROOT_FILES,'engine/judge.mjs','circuit_packs/pattern.mjs']) {
     mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
     writeFileSync(path.join(repo, file), `rule:${file}`);
   }
@@ -48,4 +48,15 @@ test('receipt expires and cannot be reused across a later work turn', () => {
   const { state, receipt } = fixture();
   const now = Date.parse('2026-09-15T02:00:00.000Z');
   assert.match(verifyWorkflowReceipt(receipt, { ...state, now }).problems.join(';'), /older than 60 minutes/);
+});
+
+test('detector or helper changes and missing implementation hashes invalidate a receipt without changing rules or source',()=>{
+ const {state,receipt}=fixture(),now=Date.parse('2026-09-15T00:10:00.000Z');
+ assert.equal(verifyWorkflowReceipt(receipt,{...state,now}).pass,true);
+ writeFileSync(path.join(state.repo,'engine/judge.mjs'),'changed detector');
+ assert.match(verifyWorkflowReceipt(receipt,{...state,now}).problems.join(';'),/implementation changed/);
+ const fresh=createWorkflowReceipt({...state,createdAt:receipt.createdAt});
+ writeFileSync(path.join(state.repo,'engine/new_helper.mjs'),'new helper');
+ assert.equal(verifyWorkflowReceipt(fresh,{...state,now}).pass,false);
+ delete fresh.executionSha256;assert.equal(verifyWorkflowReceipt(fresh,{...state,now}).pass,false);
 });

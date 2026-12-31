@@ -11,12 +11,17 @@
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { writeFileSync } from 'node:fs';
 import { readRecords, compileSourcePlan } from './engine/source_transaction.mjs';
 import { assertSource } from './assert_source.mjs';
 import { runCandidatePreflight } from './engine/candidate_preflight.mjs';
 import { loadDeliveryEvidence } from './engine/delivery_gate.mjs';
 import { formatActionableQueue } from './engine/actionable_report.mjs';
 import { loadCompileContext } from './engine/compile_context.mjs';
+import { prepareOfflineApiCandidate } from './engine/api_compile.mjs';
+import { validateCandidateSource } from './engine/candidate_source_gate.mjs';
+import { writeCandidatePreview } from './engine/preview_watch.mjs';
 
 const args = process.argv.slice(2);
 const transformPath = args.find(a => !a.startsWith('--'));
@@ -31,43 +36,64 @@ if (!transformPath) {
 }
 const t0 = Date.now();
 let stage = '启动';
+let writeCommand='commit';
 const fail = msg => { console.error(`FAIL[${stage}] (${Date.now() - t0}ms): ${msg}`); process.exit(1); };
 try {
   stage = '读取基线源';
   stage = '读取并验证 lint/check 基线证据';
-  const {source:baselineSource,baselineReport,componentTypes,pinOwners,boundEvidencePath}=loadCompileContext({artifactDir,repo:path.dirname(fileURLToPath(import.meta.url))});
+  const context=loadCompileContext({artifactDir,repo:path.dirname(fileURLToPath(import.meta.url))});
+  let {source:baselineSource,baselineReport,componentTypes,pinOwners,boundEvidencePath}=context;
+  let gateBaselineReport=baselineReport;
   const effectiveEvidenceFile=evidenceFile||boundEvidencePath;
   const tokenEvidence = loadDeliveryEvidence(effectiveEvidenceFile);
 
   stage = '执行变换';
   const transform = (await import(pathToFileURL(path.resolve(transformPath)).href)).default;
   if (typeof transform !== 'function') fail('变换必须导出 default 函数');
-  const plan = await transform(readRecords(baselineSource));
+  let plan = await transform(readRecords(baselineSource));
+  if(plan?.stage?.name&&typeof plan.transformStaged==='function'){
+    writeCommand='api';
+    stage='离线模拟并验证 API stage';
+    const prepared=await prepareOfflineApiCandidate(plan,{baselineSource,baselineReport,componentTypes,pinOwners});
+    ({plan,baselineSource,baselineReport,gateBaselineReport,componentTypes,pinOwners}=prepared);
+    console.log(`✓ API stage 离线模拟通过：${prepared.stageEvidence?.expected??'已验证'} 个目标 (${Date.now()-t0}ms)`);
+  }
   console.log(`✓ 变换 ${plan?.note || ''}：删 ${plan?.drop?.size ?? 0} 改 ${plan?.edit?.size ?? 0} 增 ${plan?.add?.length ?? 0} (${Date.now() - t0}ms)`);
 
   stage = '编译候选源';
+  const transactionPinOwners = {...pinOwners,...(plan?.pinOwners??{})};
+  const transactionComponentTypes = {...componentTypes,...(plan?.componentTypes??{})};
   const compiled = compileSourcePlan(baselineSource, plan, {
-    pinOwners, strictPrimitiveIds: true, componentTypes, allowSheetEdit: plan.allowSheetEdit === true,
+    pinOwners:transactionPinOwners, strictPrimitiveIds: true, componentTypes:transactionComponentTypes,
+    allowSheetEdit: plan.allowSheetEdit === true,
   });
   console.log(`✓ 编译通过 (${Date.now() - t0}ms)`);
 
   stage = '源级断言 A1-A10';
-  const pre = assertSource(compiled.source, { componentTypes });
+  const pre = assertSource(compiled.source, { componentTypes:transactionComponentTypes });
   for (const f of pre.findings) console.log(`  [${f.sev}] ${f.rule}: ${f.detail}`);
   if (pre.findings.length) console.log(`✗ 源级断言 ${pre.findings.length} 项（见上，逐条修复后再试）`);
+  stage = '源码及功能单元写前门禁';
+  await validateCandidateSource({baselineSource,candidateSource:compiled.source,plan,
+    componentTypes:transactionComponentTypes,pinOwners:transactionPinOwners,
+    repair:process.env.EASYEDA_REPAIR_STAGE==='1',sourceAudit:pre});
 
   stage = '候选写前全量裁判（twin + token + delivery）';
   const afterTokenEvidence = plan?.tokenEvidenceAfter ?? tokenEvidence;
   const preflight = await runCandidatePreflight({
-    candidateSource: compiled.source, baselineSource, plan, baselineReport, tokenEvidence: afterTokenEvidence, componentTypes, pinOwners,
+    candidateSource: compiled.source, baselineSource, plan, baselineReport, gateBaselineReport, tokenEvidence: afterTokenEvidence,
+    componentTypes:transactionComponentTypes,pinOwners:transactionPinOwners,
+		onCandidateModel:(model, evidence)=>writeCandidatePreview({artifactDir,model,...evidence}),
   });
+  writeFileSync(path.join(artifactDir,'last-offline-candidate.txt'),compiled.source);
+  writeFileSync(path.join(artifactDir,'last-offline-preflight.json'),JSON.stringify(preflight,null,2));
   for (const line of formatActionableQueue(preflight)) console.log(line);
   const gate = preflight.prewriteGate;
   if (!preflight.pass) {
     console.log(`✗ 写前门禁未过 (${Date.now() - t0}ms)：${gate?.problems?.join('; ')}`);
     process.exit(1);
   }
-  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交：wf lint → wf commit ${path.resolve(transformPath)}`);
+  console.log(`✓ 写前门禁全绿 (${Date.now() - t0}ms)——候选可提交：wf lint → wf ${writeCommand} ${path.resolve(transformPath)}`);
 } catch (e) {
   fail(e.message);
 }

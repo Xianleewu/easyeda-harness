@@ -1,5 +1,65 @@
 // Generic source-level construction cells. They compile a high-level intent
 // into EasyEDA records while preserving catalog identity from a verified donor.
+import {translateSourceCells} from './source_layout_ops.mjs';
+
+// Extend an aligned two-rail bank by one pitch, inserting a catalog clone
+// immediately before the end column. Both flags stay at the end of the bus.
+export function extendShuntBank(records,{model,template,end,ref,prefix='af'}={}){
+  const one=(items,role)=>{
+    if(items.length!==1)throw Error('Expected one '+role+', got '+items.length);
+    return items[0];
+  };
+  const part=name=>one(model.components.filter(c=>c.designator===name),'bank part '+name);
+  const donor=part(template),last=part(end),dx=last.x-donor.x;
+  if(!ref||model.components.some(c=>c.designator===ref)||!/^[\da-f]{2}$/i.test(prefix))
+    throw Error('Invalid or duplicate bank designator or ID prefix');
+  if(!dx||donor.y!==last.y||[donor,last].some(c=>c.pins?.length!==2||
+      c.pins.some(p=>p.x!==c.x||p.noConnected))||
+      donor.pins.some(p=>!last.pins.some(t=>t.y===p.y&&t.rot===p.rot&&t.num===p.num)))
+    throw Error('Bank pins must occupy matching rows');
+  const lines=records.filter(r=>r.head.type==='LINE');
+  const source=one(records.filter(r=>r.head.type==='COMPONENT'&&r.head.id===donor.id),'catalog donor');
+  const attrs=records.filter(r=>r.head.type==='ATTR'&&r.atom.parentId===donor.id);
+  for(const key of ['Unique ID','Device','Symbol','Footprint','Designator'])
+    if(!one(attrs.filter(r=>r.atom.key===key),key).atom.value)throw Error('Empty '+key);
+  const occupied=new Set(records.map(r=>r.head.id));
+  let seq=0,ticket=Math.max(...records.map(r=>r.head.ticket||0));
+  const add=[],roots=[last.id],buses=new Set(),edit=new Map();
+  function copy(row,atom){
+    let id;
+    do{id=prefix+(++seq).toString(16).padStart(14,'0');}while(occupied.has(id));
+    occupied.add(id);
+    add.push({head:{type:row.head.type,ticket:++ticket,id},atom});
+    return id;
+  }
+  const id=copy(source,{...source.atom,x:last.x,zIndex:1+Math.max(...records.map(r=>r.atom.zIndex||0))});
+  const uid='U'+id.toUpperCase();
+  if(records.some(r=>r.atom.key==='Unique ID'&&r.atom.value===uid))throw Error('Duplicate bank Unique ID '+uid);
+  for(const row of attrs){
+    const a={...row.atom,parentId:id};
+    if(Number.isFinite(a.x))a.x+=dx;
+    if(a.key==='Designator')a.value=ref;
+    if(a.key==='Unique ID')a.value=uid;
+    copy(row,a);
+  }
+  const touch=(a,y)=>a.startX===last.x&&a.endX===last.x&&[a.startY,a.endY].includes(y);
+  for(const p of last.pins){
+    const leg=one(lines.filter(r=>touch(r.atom,-p.y)),'terminal leg at '+last.x+','+p.y);
+    const group=leg.atom.lineGroup;
+    const y=leg.atom.startY===-p.y?leg.atom.endY:leg.atom.startY;
+    const spine=one(lines.filter(({atom:a})=>a.lineGroup===group&&a.startY===y&&a.endY===y&&
+      [a.startX,a.endX].includes(last.x)&&[a.startX,a.endX].includes(donor.x)),'bank rail at '+y);
+    const tail=one(lines.filter(r=>r!==leg&&r.atom.lineGroup===group&&touch(r.atom,y)),'flag lead at '+y);
+    const fy=tail.atom.startY===y?tail.atom.endY:tail.atom.startY;
+    const flag=one(model.netflags.filter(f=>f.id&&f.x===last.x&&f.y===-fy),'flag at '+last.x+','+fy);
+    if(buses.has(group)||roots.includes(flag.id))throw Error('Bank requires distinct rails');
+    roots.push(flag.id);buses.add(group);
+    for(const row of [leg,spine])copy(row,{...row.atom,startX:row.atom.startX+dx,endX:row.atom.endX+dx});
+    edit.set(tail.head.id,{...tail.atom,startX:last.x+dx,endX:last.x+dx});
+  }
+  for(const [key,atom] of translateSourceCells(records,[{id:'bank-end',roots,dx,dy:0}]).edit)edit.set(key,atom);
+  return {add,edit,componentTypes:{[id]:'part'},stage:{name:'extend shunt bank',roots:[...roots,...buses,id]}};
+}
 
 function orthogonal([x1,y1,x2,y2]){return x1===x2||y1===y2;}
 

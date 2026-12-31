@@ -97,6 +97,8 @@ test('IC 扇出:net 标签左右成列 + 正交短桩 → tier2 偏差为 0(用 
 	const fo = icFanout(ic, pinNet, 0, 0);
 	const model = { components: [fo.icModel], wires: fo.wires, netflags: fo.netflags };
 	const geom = twinPredict(model, snap);
+	const rows=geom.components[0].attrs.filter(a=>a.valueVisible&&a.bbox);
+	assert.ok(rows[1].bbox.maxY<=rows[0].bbox.minY-4,'measured annotation heights retain the declared row gap');
 	const rep = judgeTokens(geom, { drc: DRC_CLEAN });
 	const bad = rep.tier2.filter(r => !r.conform);
 	const detail = bad.map(r => `${r.token}: ${JSON.stringify(r.detail)}`).join('\n  ');

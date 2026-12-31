@@ -78,7 +78,7 @@ export function transplantFootprintGeometry(templateSource, donorSource, { uuid 
 	if (!template.length || template[0]?.head?.type !== 'DOCHEAD') throw new Error('Target footprint template has no document header');
 	const geometry = donor.filter(record => FOOTPRINT_GEOMETRY_TYPES.has(record?.head?.type));
 	if (!geometry.length) throw new Error('Donor footprint has no drawing geometry');
-	const kept = template.filter(record => !FOOTPRINT_GEOMETRY_TYPES.has(record?.head?.type) && record?.head?.type !== 'ELE_PLACEHOLDER')
+	const kept = template.filter(record => !FOOTPRINT_GEOMETRY_TYPES.has(record?.head?.type) && !['ELE_PLACEHOLDER', 'NET'].includes(record?.head?.type))
 		.map(record => ({ head: { ...record.head }, atom: { ...record.atom } }));
 	kept[0].atom.docType = 'PCB';
 	if (uuid) kept[0].atom.uuid = uuid;
@@ -91,12 +91,14 @@ export function transplantFootprintGeometry(templateSource, donorSource, { uuid 
 	return { source: output, audit };
 }
 
-function padBox(pad) {
+function padBox(pad, legacy = false) {
 	const shape = pad?.defaultPad;
 	if (!shape || !Number.isFinite(shape.width) || !Number.isFinite(shape.height)) return null;
 	const cx = Number(pad.centerX), cy = Number(pad.centerY);
 	if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
-	const angle = ((Number(pad.padAngle) || 0) + (Number(pad.relativeAngle) || 0)) % 180;
+	// The format defines relativeAngle as a drill angle. Keep the previous
+	// envelope separately for the frozen acceptance gate.
+	const angle = ((Number(pad.padAngle) || 0) + (legacy ? Number(pad.relativeAngle) || 0 : 0)) % 180;
 	const quarterTurn = Math.abs(angle) > 45 && Math.abs(angle) < 135;
 	const w = quarterTurn ? shape.height : shape.width;
 	const h = quarterTurn ? shape.width : shape.height;
@@ -148,16 +150,56 @@ export function analyzeFootprintSource(source, policy = {}) {
 	const p = { ...DEFAULT_POLICY, ...policy };
 	const records = parseEasyEdaRecords(source);
 	const pads = records.filter(r => r?.head?.type === 'PAD').map(r => r.atom);
-	const padBoxes = pads.map(padBox).filter(Boolean);
+	const padBoxes = pads.map(pad=>padBox(pad)).filter(Boolean);
 	const copper = union(padBoxes);
+	const legacyCopper = union(pads.map(pad=>padBox(pad,true)).filter(Boolean));
 	const silk = records
 		.filter(r => r?.atom?.layerId === 3 && ['POLY', 'LINE', 'FILL'].includes(r?.head?.type))
 		.map(r => ({ type: r.head.type, box: silkBox(r.atom) })).filter(x => x.box);
 	const deviations = [];
+	if (p.centerMarks) {
+		const marks=records.filter(({head,atom})=>[3,4].includes(atom.layerId) &&
+			(FOOTPRINT_GEOMETRY_TYPES.has(head.type)||head.type==='TEXT'||head.type==='ATTR'&&(atom.valueVisible||atom.keyVisible)));
+		const [left,right]=padBoxes.slice().sort((a,b)=>a.minX-b.minX);
+		const {clearanceMil,minWidthMil}=p.centerMarks;
+		if(marks.length!==2||!left||!right||!(clearanceMil>0&&minWidthMil>0))
+			deviations.push({kind:'center-mark-pair',ids:marks.map(m=>m.head.id),count:marks.length});
+		else {
+			const axis=(left.minY+left.maxY)/2,mid=(left.maxX+right.minX)/2;
+			const ys=[];
+			for(const {head,atom} of marks){
+				const {path,width}=atom,box=silkBox(atom);
+				if(head.type!=='POLY'||atom.layerId!==3||!box||!(width>=minWidthMil)||path?.length!==5||
+					path[2]!=='L'||path[1]!==path[4]||path[0]===path[3]||![path[0],path[1],path[3]].every(Number.isFinite)||
+					Math.abs((path[0]+path[3])/2-mid)>0.01||box.minX-left.maxX<clearanceMil||right.minX-box.maxX<clearanceMil)
+					deviations.push({kind:'center-mark-geometry',id:head.id,box,clearanceMil,minWidthMil});
+				else ys.push(path[1]-axis);
+			}
+			if(ys.length===2&&(ys[0]*ys[1]>=0||Math.abs(ys[0]+ys[1])>0.01||Math.abs(ys[0]-ys[1])<=marks.reduce((n,m)=>n+m.atom.width/2,0)))
+				deviations.push({kind:'center-mark-symmetry',ids:marks.map(m=>m.head.id),ys});
+		}
+	}
+	if (p.noSilkscreen === true) {
+		for (const {head,atom} of records) {
+			if (![3,4].includes(atom.layerId)) continue;
+			if (head.type==='ATTR' && !atom.valueVisible && !atom.keyVisible) continue;
+			if (FOOTPRINT_GEOMETRY_TYPES.has(head.type) || ['ATTR','TEXT'].includes(head.type))
+				deviations.push({kind:'silkscreen-forbidden',id:head.id,layer:atom.layerId,primitive:head.type});
+		}
+	}
 	if (!records.length) deviations.push({ kind: 'footprint-source-missing-or-unreadable' });
 	if (pads.length !== p.padCount) deviations.push({ kind: 'pad-count', actual: pads.length, expected: p.padCount });
-	if (pads.some(x => x.hole != null || x.layerId !== 1)) deviations.push({ kind: 'not-two-terminal-smd' });
-	if (!copper) deviations.push({ kind: 'pad-geometry-missing' });
+	if (p.reflowPattern) deviations.push(...auditReflowPattern(pads,p.reflowPattern));
+	const suspectPads = pads.filter(x => x.hole != null || x.layerId !== 1);
+	if (suspectPads.length) deviations.push({
+		kind: 'not-two-terminal-smd',
+		pads: suspectPads.map(({num, layerId, centerX, centerY, hole}) => ({
+			num, layerId, centerX, centerY, hole,
+			reason: layerId !== 1 ? 'unexpected-pad-layer' :
+				hole.width === 0 && hole.height === 0 ? 'verify-zero-size-hole-record' : 'hole-record-present',
+		})),
+	});
+	if (!copper || padBoxes.length!==pads.length) deviations.push({ kind: 'pad-geometry-missing' });
 	let copperLongMil = null, copperShortMil = null;
 	if (copper) {
 		const spans = [copper.maxX - copper.minX, copper.maxY - copper.minY].sort((a, b) => b - a);
@@ -166,7 +208,13 @@ export function analyzeFootprintSource(source, policy = {}) {
 			deviations.push({ kind: 'copper-envelope-too-large', copperLongMil, copperShortMil,
 				maxCopperLongMil: p.maxCopperLongMil, maxCopperShortMil: p.maxCopperShortMil });
 		}
-		for (const [index, item] of silk.entries()) if (outside(item.box, copper, p.silkEnvelopeToleranceMil)) {
+		else if (legacyCopper) {
+			const [long,short]=[legacyCopper.maxX-legacyCopper.minX,legacyCopper.maxY-legacyCopper.minY].sort((a,b)=>b-a);
+			if(long>p.maxCopperLongMil||short>p.maxCopperShortMil)
+				deviations.push({kind:'legacy-copper-envelope-review',legacyCopper,copper});
+		}
+		for (const [index, item] of silk.entries()) if (outside(item.box, copper, p.silkEnvelopeToleranceMil) ||
+			(legacyCopper && outside(item.box,legacyCopper,p.silkEnvelopeToleranceMil))) {
 			deviations.push({ kind: 'outer-top-silkscreen', index, primitive: item.type, box: item.box });
 		}
 	}
@@ -174,8 +222,72 @@ export function analyzeFootprintSource(source, policy = {}) {
 		conform: deviations.length === 0,
 		deviations,
 		detail: { records: records.length, pads: pads.length, topSilkPrimitives: silk.length,
-			copperLongMil, copperShortMil, copperBox: copper, policy: p },
+			copperLongMil, copperShortMil, copperBox: copper, legacyCopperBox:legacyCopper, policy: p },
 	};
+}
+
+// Repair a legacy zero-size drill only when a second drawing from the
+// same catalog source independently proves the exact surface pad pattern.
+// Caller must supply the verified project library exports, including META.
+export function reconcileSurfacePads(source, witness) {
+	const inspect = text => {
+		if(typeof text!=='string')throw Error('Expected a complete footprint archive');
+		const rows=parseEasyEdaRecords(text);
+		if(rows.length!==text.split('\n').filter(s=>s.trim()).length)throw Error('Incomplete footprint archive');
+		const origins=new Set(rows.filter(r=>r.head.type==='META').map(r=>r.atom.source).filter(Boolean));
+		const ids=new Set(rows.filter(r=>r.head.type==='DOCHEAD').map(r=>r.atom.uuid));
+		const pads=rows.filter(r=>r.head.type==='PAD').map(r=>r.atom);
+		if(origins.size!==1||ids.size!==1||![...ids][0]||pads.length!==2||
+			new Set(pads.map(p=>p.num)).size!==2||pads.some(p=>!p.num||p.layerId!==1||
+			p.defaultPad?.padType!=='RECT'||p.specialPad?.length||!Number.isFinite(p.centerX)||
+			!Number.isFinite(p.centerY)||!(p.defaultPad.width>0&&p.defaultPad.height>0))||
+			rows.some(r=>r.head.type==='VIA'))throw Error('Unverified surface pad pattern');
+		return {rows,pads,id:[...ids][0],origin:[...origins][0]};
+	};
+	const a=inspect(source),b=inspect(witness);
+	if(a.id===b.id||a.origin!==b.origin)throw Error('Expected distinct footprints from the same catalog source');
+	for(const pad of a.pads){
+		const other=b.pads.find(p=>p.num===pad.num);
+		if(!other||other.hole!==null||pad.hole?.holeType!=='ROUND'||pad.hole.width!==0||pad.hole.height!==0)
+			throw Error('Unproven zero drill on pad '+pad.num);
+		for(const k of ['centerX','centerY','defaultPad','padAngle','relativeAngle','padOffsetX','padOffsetY','padType'])
+			if(JSON.stringify(pad[k])!==JSON.stringify(other[k]))throw Error('Pad geometry mismatch '+pad.num+' '+k);
+		pad.hole=null;
+		pad.relativeAngle=null;
+		pad.padOffsetX=pad.padOffsetY=0;
+	}
+	return a.rows.map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)+'|').join('\n')+'\n';
+}
+
+// A reflow pattern describes the clear gap, the individual land length
+// and the transverse width. Store the manufacturing limits independently
+// of the selected nominal geometry and check the actual two copper pads.
+export function auditReflowPattern(pads, spec) {
+	const sorted=[...pads].sort((a,b)=>a.centerX-b.centerX);
+	if(sorted.length!==2 || new Set(sorted.map(p=>p.num)).size!==2 ||
+		sorted.some(p=>!p.num || p.layerId!==1 || p.hole!=null || p.specialPad?.length ||
+			p.defaultPad?.padType!=='RECT'||p.defaultPad.radius>0||p.padAngle%180!==0 ||
+			!Number.isFinite(p.centerX)||!Number.isFinite(p.centerY)||
+			!Number.isFinite(p.defaultPad.width)||!Number.isFinite(p.defaultPad.height)))
+		return [{kind:'unsupported-reflow-pattern',pins:sorted.map(p=>p.num)}];
+	const [a,b]=sorted,findings=[];
+	const check=(key,value,pin)=>{
+		const limit=spec?.[key];
+		if(!Array.isArray(limit)||limit.length!==2||!limit.every(Number.isFinite)||
+			limit[0]<=0||limit[0]>limit[1]||value<limit[0]||value>limit[1])
+			findings.push({kind:'reflow-dimension',key,pin,value,limit});
+	};
+	if(a.centerY!==b.centerY||a.centerX!==-b.centerX||a.centerY!==0||
+		a.defaultPad.width!==b.defaultPad.width||a.defaultPad.height!==b.defaultPad.height)
+		findings.push({kind:'asymmetric-reflow-pattern',centers:sorted.map(p=>[p.centerX,p.centerY])});
+	for(const p of sorted){
+		check('landLength',p.defaultPad.width,p.num);
+		check('landWidth',p.defaultPad.height,p.num);
+	}
+	const length=(a.defaultPad.width+b.defaultPad.width)/2;
+	check('gap',b.centerX-a.centerX-length,'pair');
+	check('span',b.centerX-a.centerX+length,'pair');
+	return findings;
 }
 
 export function sanitizePassiveFootprintSource(source, { uuid = '', title = '', policy = {} } = {}) {
@@ -188,6 +300,8 @@ export function sanitizePassiveFootprintSource(source, { uuid = '', title = '', 
 	let silkIndex = 0;
 	const kept = records.filter(record => {
 		const isSilk = record?.atom?.layerId === 3 && ['POLY', 'LINE', 'FILL'].includes(record?.head?.type);
+		if (policy.noSilkscreen && [3,4].includes(record.atom.layerId) &&
+			(FOOTPRINT_GEOMETRY_TYPES.has(record.head.type) || record.head.type==='TEXT')) return false;
 		if (!isSilk) return true;
 		const remove = outer.has(silkIndex++);
 		return !remove;
@@ -201,7 +315,8 @@ export function sanitizePassiveFootprintSource(source, { uuid = '', title = '', 
 	if (!after.conform) throw new Error(`Sanitized passive footprint still fails: ${JSON.stringify(after.deviations)}`);
 	const hasDocumentHeader = kept.some(record => record?.head?.type === 'DOCHEAD');
 	return { source: output, editableSource: hasDocumentHeader ? editableFootprintDocumentSource(output, { uuid }) : null,
-		removedTopSilk: outer.size, before, after };
+		removedTopSilk: policy.noSilkscreen ? records.filter(r=>r.atom.layerId===3 &&
+			(FOOTPRINT_GEOMETRY_TYPES.has(r.head.type)||r.head.type==='TEXT')).length : outer.size, before, after };
 }
 
 function evidenceFor(table, ref, footprintUuid) {

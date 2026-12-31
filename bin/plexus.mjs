@@ -68,7 +68,7 @@ async function main() {
 		writeFileSync(reportFile, JSON.stringify(report, null, 2), 'utf8');
 		printPcbReport(report);
 		console.log(`report -> ${reportFile}`);
-		process.exit(report.pass ? 0 : 1);
+		process.exit(report.deterministicPass ? 0 : 1);
 	}
 
 	if (cmd === 'pcb-judge-live') {

@@ -128,11 +128,22 @@ export function evaluateDrcEvidence(raw, { completion='', fresh=false, invoked=f
 	// violations.  Accept that post-call completion row only when the severities
 	// returned by the freshly awaited verbose API agree with it.  This recovers
 	// the information count omitted by some clients without trusting stale UI.
-	if(invoked&&Array.isArray(raw)){
-		const apiError=raw.filter(row=>row?.type==='error'||row?.type==='fatalError').reduce((n,row)=>n+(Number.isSafeInteger(row.count)?row.count:0),0);
-		const apiWarning=raw.filter(row=>row?.type==='warn'||row?.type==='warning').reduce((n,row)=>n+(Number.isSafeInteger(row.count)?row.count:0),0);
-		if(apiError!==counts.error||apiWarning!==counts.warning)return{...fromApi,source:'api-ui-mismatch'};
-	}
+  if (invoked) {
+    // V4 emits one row per diagnostic (possibly with many affected
+    // primitives). Only reconcile a recognized schema with the native totals.
+    const mismatch = () => ({...fromApi, verified:false, pass:false, source:'api-ui-mismatch'});
+    if (!Array.isArray(raw)) return mismatch();
+    const totals={fatalError:0,error:0,warn:0,warning:0,info:0};
+    for (const row of raw) {
+      if (!row || !Object.hasOwn(totals,row.type)) return mismatch();
+      const n = !Object.hasOwn(row,'count') && Array.isArray(row.primitives) && typeof row.rule==='string' ? 1 : row.count;
+      if (!Number.isSafeInteger(n) || n<0) return mismatch();
+      totals[row.type]+=n;
+    }
+    if (totals.fatalError!==parsed.fatal || totals.error!==parsed.error ||
+        totals.warn+totals.warning!==counts.warning ||
+        (raw.some(row=>row.type==='info') && totals.info!==counts.info)) return mismatch();
+  }
   return{verified:true,pass:Object.values(counts).every(n=>n===0),counts,unknown:[],missingSeverities:[],source:'native-completion',fatal:parsed.fatal,ordinaryError:parsed.error,line:parsed.line};
 }
 
