@@ -261,3 +261,62 @@ test('inherited flag text retains measured dimensions when a native side label i
  assert.throws(()=>run(false),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
  assert.throws(()=>run(true,10),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
 });
+
+test('unchanged library-resolved flag survives null source metadata, never a changed or removed child',()=>{
+ const f=L('COMPONENT','f',{partId:'rail',x:30,y:-10,rotation:0});
+ const label=L('ATTR','fg',{parentId:'f',key:'Global Net Name',value:null,valueVisible:true,x:35,y:-10});
+ const baselineSource=[source(),f,label].join('|\n');
+ const flag={id:'f',type:'netflag',net:'N',x:30,y:10,bbox:{minX:29,minY:8,maxX:31,maxY:12},nameVisible:true,nameBox:{minX:32,minY:10,maxX:38,maxY:18}};
+ const opts={baselineSource,baselineGeometry:{...geometry,netflags:[flag]},baselineNets:{P1:{'1':'N'}},componentTypes:{p:'part',f:'netflag'}};
+ assert.equal(predictSourceCandidate(baselineSource,opts).model.netflags[0].net,'N');
+ for(const bad of [[source(),f].join('|\n'),baselineSource.replace('"x":35','"x":36')])
+   assert.throws(()=>predictSourceCandidate(bad,opts),/component-role-unknown/);
+});
+
+test('local wire names cover every connected bend and stop at a disconnected segment',()=>{
+  const start=source().replace('"endX":30','"endX":15');
+  const s=[start,...[[15,10,15,20],[15,20,30,20],[30,20,30,10],[40,10,45,10]].map(([x,y,u,v],i)=>
+    L('LINE','seg'+i,{lineGroup:'w',startX:x,startY:-y,endX:u,endY:-v}))].join('|\n');
+  const g={...geometry,wires:[],components:[{...geometry.components[0],pins:[...geometry.components[0].pins,{num:'2',x:30,y:10}]}]};
+  const out=predictSourceCandidate(s,{baselineSource:start,baselineGeometry:g,baselineNets:{P1:{1:'',2:''}},componentTypes:{p:'part'}});
+  const n=out.nets.P1[1];assert.match(n,/^LOCAL_/);
+  assert.deepEqual(out.model.wires.map(w=>w.net),[n,n,n,n,'']);
+});
+
+test('visible expressions track their source field and reject frozen captions',()=>{
+  const before=source().replace('"value":"part"','"value":"={Manufacturer Part}"')+'|\n'+
+    L('ATTR','m',{parentId:'p',key:'Manufacturer Part',value:'Model-A'});
+  const measured={minX:0,minY:10,maxX:32.1,maxY:18};
+  const model=structuredClone(geometry);
+  model._requireRenderedText=true;
+  model.components[0].attrs.push(
+    {key:'Name',value:'={Manufacturer Part}',valueVisible:true,x:0,y:10,bbox:measured},
+    {key:'Manufacturer Part',value:'Model-A',valueVisible:false});
+  const options={baselineSource:before,baselineGeometry:model,baselineNets:{P1:{1:'N'}},componentTypes:{p:'part'}};
+  const predict=s=>predictSourceCandidate(s,options).model.components[0].attrs.find(a=>a.key==='Name');
+  const changed=before.replace('Model-A','Model-A-Grade-2');
+  const frozen=changed.replace('={Manufacturer Part}','Model-A');
+  assert.deepEqual(predict(before).bbox,measured);
+  assert.throws(()=>predict(changed),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
+  assert.throws(()=>predict(before.split('|\n').slice(0,-1).join('|\n')),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
+  options.resolvedAttributesByRef={P1:{Name:'Model-A','Manufacturer Part':'Model-A-Grade-2'}};
+  assert.throws(()=>predict(frozen),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
+  for(const bad of [frozen.replace('Model-A','OTHER'),frozen.replace('"value":"Model-A"','"fontSize":18,"value":"Model-A"')])
+    assert.throws(()=>predict(bad),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
+  model.components[0].attrs.at(-1).value='different';
+  assert.throws(()=>predict(frozen),/VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN/);
+});
+
+test('live supplier description needs unchanged device, symbol and supplier code and cannot undo a deletion',()=>{
+  const key='LCSC Part Name', value='catalog description';
+  const attr=(k,v)=>'|\n'+L('ATTR',k,{parentId:'p',key:k,value:v,valueVisible:false});
+  const bound=source()+attr('Device','dev')+attr('Symbol','sym')+attr('Supplier Part','code');
+  const baselineGeometry=structuredClone(geometry);
+  baselineGeometry.components[0].attrs.push({key,value,valueVisible:false,bbox:null});
+  const replay=(before,after)=>predictSourceCandidate(after,{baselineSource:before,baselineGeometry,
+    baselineNets:{P1:{1:'N'}},componentTypes:{p:'part'}}).model.components[0].attrs.find(a=>a.key===key)?.value;
+  assert.equal(replay(bound,bound),value);
+  assert.equal(replay(bound,bound.replace('"code"','"another"')),undefined);
+  assert.equal(replay(bound+attr(key,value),bound),undefined);
+  assert.equal(replay(source(),source()),undefined);
+});

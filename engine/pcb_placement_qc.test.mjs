@@ -2,6 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boardFromOutlineSource, judgePcbPlacement, rectangleUnionArea } from './pcb_placement_qc.mjs';
 
+test('fixed outline checks individual axes, including a swapped or undersize board', () => {
+	const s = base();
+	const check = boardLimits => judgePcbPlacement(s, {...policy(), boardLimits}).results
+		.find(r => r.id === 'PCB-BOARD').deviations.filter(r => r.kind === 'board-dimension');
+	assert.deepEqual(check({widthMm: 15.24, heightMm: 10.16}), []);
+	assert.deepEqual(check({widthMm: 10.16, heightMm: 15.24}).map(d => d.axis), ['width', 'height']);
+	for (const heightMm of [11, 10, 0, null, '10.16', NaN]) {
+		const [issue] = check({heightMm});
+		assert.equal(issue.axis, 'height');
+		assert.deepEqual(issue.bbox, s.board.bbox);
+	}
+	s.board.bbox.maxX += 0.00009;
+	assert.deepEqual(check({widthMm: 15.24}), []);
+	s.board.bbox.maxX += 0.001;
+	assert.equal(check({widthMm: 15.24}).length, 1);
+});
+
 test('surface mating needs an outward normal and vertical footprint evidence',()=>{
  const s=base(),c=s.components[0];
  c.footprint={uuid:'f'};
@@ -222,4 +239,59 @@ test('mating face projection uses the drawing offset from origin, independent of
   directionEvidence:{basis:'drawing',rotation:0,footprintUuid:'f',faceOffsetMil}
  }]}).results.find(r=>r.id==='PCB-CONNECTORS').pass;
  assert.ok(check(112));assert.equal(check(111),false);assert.equal(check(undefined),false);
+});
+
+test('pad-specific unrouted evidence is retained for routing and does not excuse stray copper',()=>{
+ const s=base();
+ s.components.slice(0,2).forEach((c,i)=>Object.assign(c.pads[0],{id:'pin'+i,net:'signal'}));
+ const d={errorType:'No Connection',ruleName:'Common',obj1Type:'SMD Pad',obj1:'pin0'};
+ const run=(stage,changes={})=>judgePcbPlacement({...s,drc:{verified:true,findings:[{...d,...changes}]}},{...policy(),stage}).results.find(r=>r.id==='PCB-NATIVE-DRC');
+ assert.equal(run('placement').detail.unrouted[0].pad,'pin0');
+ assert.equal(run('routed').pass,false);
+ for(const change of [{obj1:'unknown'},{obj1Type:'Via'},{obj2:'pin1'}])assert.equal(run('placement',change).pass,false);
+ s.components[1].pads[0].net='other';
+ assert.equal(run('placement').pass,false);
+});
+
+test('opposite silk and SMD bodies may coincide but a multilayer pad excludes both faces',()=>{
+ const s=base(),[a,b]=s.components,[x,y]=s.designators;
+ b.layer=2;b.bbox=a.bbox;x.layer=3;y.layer=4;y.bbox=x.bbox;
+ const pad=a.pads[0];pad.hole=['ROUND',10];pad.layer=1;
+ const issues=()=>judgePcbPlacement(s,policy()).results.flatMap(o=>o.deviations);
+ assert.ok(!issues().some(i=>/opposite-pad|designator-overlap/.test(i.kind)));
+ pad.layer=12;
+ assert.ok(issues().some(i=>i.kind==='opposite-pad-clearance'&&i.other===b.ref&&i.pad==='1'&&i.gap===0));
+ pad.bbox=y.bbox;
+ assert.ok(issues().some(i=>i.kind==='designator-on-opposite-pad'&&i.ref===b.ref));
+ y.layer=3;
+ assert.ok(issues().some(i=>i.kind==='designator-overlap'));
+});
+
+test('drill clearance includes land corners and both sides, only contained thermal holes are exempt',async()=>{
+ const {viaLandGaps}=await import('./pcb_placement_qc.mjs');
+ const bbox={minX:0,minY:0,maxX:40,maxY:40};
+ const hole={id:'via',x:43,y:44,diameter:8};
+ const snap={components:[{ref:'P',pads:[1,2].map(layer=>({number:layer,layer,bbox}))}],viaDrills:[hole]};
+ const review=()=>viaLandGaps(snap,{minimumMil:2,thermal:['P.1']});
+ assert.deepEqual(review().map(v=>[v.layer,v.gapMil]),[[1,1],[2,1]]);
+ hole.x=44;hole.y=45;assert.deepEqual(review(),[]);
+ hole.x=20;hole.y=20;assert.deepEqual(review().map(v=>v.layer),[2]);
+ hole.x=2;assert.equal(review().length,2);
+ hole.diameter=0;assert.throws(review);
+});
+
+test('via mask clearance uses the expanded corners, not one margin for all pad numbers',async()=>{
+ const {viaLandGaps}=await import('./pcb_placement_qc.mjs');
+ const bbox={minX:0,minY:0,maxX:20,maxY:20};
+ const snap={components:[{ref:'J',pads:['one','two'].map((id,i)=>({id,number:'1',layer:i+1,bbox}))}],
+  viaDrills:[{id:'drill',x:26,y:28,diameter:8}]};
+ const mask={minimumMil:3.5,expansionByPadMil:{one:1,two:2}};
+ const review=()=>viaLandGaps(snap,{minimumMil:5,mask});
+ const [hit]=review();assert.equal(review().length,1);
+ assert.equal(hit.kind,'via-drill-near-mask');assert.equal(hit.layer,2);assert.equal(hit.padId,'two');
+ assert.deepEqual(hit.at,[26,28]);assert.equal(hit.gapMil,6);assert.equal(hit.maskGapMil,Math.hypot(4,6)-4);
+ delete mask.expansionByPadMil.one;assert.throws(review,/Missing solder mask expansion/);
+ mask.expansionByPadMil.one=-5;snap.viaDrills[0].x=20;
+ assert.equal(review().length,2);assert.ok(review().every(d=>d.kind==='via-drill-near-smd'));
+ mask.minimumMil=0;assert.throws(review,/Invalid drill-to-mask/);
 });

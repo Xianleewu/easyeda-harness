@@ -7,6 +7,8 @@ import {isDeepStrictEqual as equal} from 'node:util';
 import path from 'node:path';
 import {executeCode} from './bridge_client.mjs';
 import {loadAndVerifyWorkflowReceipt} from './workflow_receipt.mjs';
+import {openPadIndex} from './pcb_placement_qc.mjs';
+import {provePlaneTree} from './pcb_plane_tree.mjs';
 
 const digest=x=>createHash('sha256').update(x).digest('hex');
 const json=file=>JSON.parse(readFileSync(file,'utf8'));
@@ -72,6 +74,30 @@ export function checkAssemblyPair(sch,pcb,snapshot){
    throw Error('Net mismatch '+ref+'.'+p.number+' at '+p.x+','+p.y);
  }
 }
+// A placement review may include the plane end of a native airwire. Require
+// independent ratline readback, the placement judge's complete endpoint list
+// and a fresh proof from the paired source. Keep every marker unresolved.
+export function checkReviewAirwires(snapshot,source,ratlines,context){
+ const {document,drc}=snapshot,report=context?.report;
+ const check=report?.results?.find(r=>r.id==='PCB-NATIVE-DRC');
+ if(!document?.uuid||!document.parentProjectUuid||!equal(context?.document,document)||
+    !equal(ratlines?.document,document)||!snapshot.ratlines?.length||!equal(ratlines.items,snapshot.ratlines)||
+    !drc.verified||!drc.planeTree?.copperEnds?.length||!report.deterministicPass||report.deviationCount!==0||
+    !check?.pass||check.detail?.stage!=='placement'||check.detail.findings!==drc.findings.length)
+  throw Error('Missing measured plane review evidence');
+ const proof=provePlaneTree(snapshot,source,ratlines.items);
+ if(!equal(proof,drc.planeTree))throw Error('Stale plane tree in review');
+ const {openNet}=openPadIndex(snapshot);
+ const pending=drc.findings.map(f=>{
+  const net=openNet(f);
+  if(net)return {pad:f.obj1,net};
+  if(proof.copperEnds.includes(f.obj1))return {planeEndpoint:f.obj1,net:proof.net};
+  throw Error('Unsupported review endpoint '+f.obj1+' '+f.errorType);
+ });
+ if(!equal(pending,check.detail.unrouted))throw Error('Review endpoints differ from placement report');
+ return pending;
+}
+
 export function prepareBoardReview(plan,ctx){
  const {baseline,file,sha256,evidence,identityMap:map,folder}=plan;
  const previous=unpack(readFileSync(baseline)),bytes=readFileSync(file);
@@ -104,7 +130,7 @@ export function prepareBoardReview(plan,ctx){
  }
  const read=n=>json(path.join(evidence,n));
  const snapshot=read('pcb-snapshot.json'),pn=read('pcb-netlist.json');
- const measured=read('pcb-context.json').report;
+ const context=read('pcb-context.json'),measured=context.report;
  const ref=read('pcb-readback.json');
  const sch=readdirSync(evidence).filter(f=>/^native-.*\.json$/.test(f)).map(n=>read(n).value);
  const project=snapshot.document.parentProjectUuid;
@@ -118,7 +144,10 @@ export function prepareBoardReview(plan,ctx){
   checkAssemblyPair(v.netlist.components,pn.netlist.components,snapshot);
  }
  const findings=snapshot.drc.findings;
- if(findings.some(f=>!['Connection Error','Differential Pair Error'].includes(f.errorType)))
+ const {openNet}=openPadIndex(snapshot);
+ if(findings.some(f=>f.errorType==='No Connection'&&['Fill Region','Via'].includes(f.obj1Type)))
+  checkReviewAirwires(snapshot,ref.source,read('pcb-ratlines.json'),context);
+ else if(findings.some(f=>!['Connection Error','Differential Pair Error'].includes(f.errorType)&&!openNet(f)))
   throw Error('Unsupported PCB conflict in review');
  for(const id of ['PCB-COVERAGE','PCB-BOARD','PCB-CONNECTORS','PCB-DESIGNATORS','PCB-PRESERVED-PLACEMENT'])
   if(!measured.results.some(r=>r.id===id&&r.pass))throw Error('Unverified '+id);

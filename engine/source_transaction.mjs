@@ -158,6 +158,28 @@ export function verifyPersistedSource(expectedSource, actualSource, uuid) {
   checkSourceIdentity(actualSource, uuid);
   const normalize = records => {
     const parents=new Map(records.filter(r=>r.head.type==="COMPONENT").map(r=>[r.head.id,r.atom]));
+    // Online save moves a lone hidden Device UUID into an otherwise empty
+    // DeviceName cache. Preserve the UUID and reject any other cache metadata.
+    // Two importer passes can alternate between omitted and false on
+    // a BOM-excluded land pattern. Bind this case to a paired Device UUID
+    // relocation and the explicit empty supplier and populated PCB flag.
+    const devices=new Map(),relocated=new Map();
+    for(const {head,atom} of records)if(head.type==='ATTR'&&atom.key==='Device')
+      devices.set(atom.parentId,devices.has(atom.parentId)?null:atom);
+    for(const [id,attr] of devices){
+      const cache=parents.get(id)?.attrs?.DeviceName;
+      if(!cache||attr?.value!==''||attr.keyVisible||attr.valueVisible)continue;
+      let uuid;
+      try{uuid=JSON.parse(cache)?.uuid;}catch{continue;}
+      if(typeof uuid==='string'&&/^[0-9a-f]{16}$/i.test(uuid)&&cache===JSON.stringify({name:'',uuid,source:''}))
+        relocated.set(id,uuid);
+    }
+    // Imported discrete diodes can acquire the same inactive editor default.
+    // Require both a diode package and explicit device classification.
+    const diodePackages=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Supplier Footprint'&&
+      /^SOD-\d+[A-Z]?$/.test(r.atom.value)).map(r=>r.atom.parentId));
+    const diodes=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Description'&&
+      /^(?:二极管配置|Diode Configuration)[:：]/i.test(r.atom.value)).map(r=>r.atom.parentId));
     const resistors=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Designator'&&/^R[0-9]+$/.test(r.atom.value)).map(r=>r.atom.parentId));
     const ohmic=new Set(records.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Value'&&/^[0-9]+(?:[.][0-9]+)?[mkM]?Ω$/.test(r.atom.value)).map(r=>r.atom.parentId));
     return new Map(records.flatMap(r => {
@@ -166,14 +188,30 @@ export function verifyPersistedSource(expectedSource, actualSource, uuid) {
     // Online reload may store a hidden UUID only on its component. The
     // full parent record is still compared, including both cached names.
     if(record?.type==="ATTR"&&record.atom.value==="")record.atom.value=componentBinding(parents.get(r.atom.parentId),r.atom);
+    if(record?.type==='COMPONENT'&&relocated.has(key))record.atom.attrs={...record.atom.attrs,DeviceName:null};
+    if(record?.type==='ATTR'&&r.atom.key==='Device'&&relocated.has(r.atom.parentId))record.atom.value=relocated.get(r.atom.parentId);
     // The desktop emits false before reload and omits it on symbol import.
-    // Only an ohmic resistor can lose this unrelated, inactive switch default.
-    if(record?.type==='COMPONENT'&&resistors.has(key)&&ohmic.has(key)&&record.atom.attrs?.isSwitchClose===false){
+    // Preserve explicit true and all switch state on unclassified devices.
+    if(record?.type==='COMPONENT'&&(resistors.has(key)&&ohmic.has(key)||diodePackages.has(key)&&diodes.has(key))&&record.atom.attrs?.isSwitchClose===false){
       record.atom.attrs={...record.atom.attrs};delete record.atom.attrs.isSwitchClose;
     }
     return record?[[key,record]]:[];
   }));};
-  const expected = normalize(readRecords(expectedSource)), actual = normalize(readRecords(actualSource));
+  const priorRows=readRecords(expectedSource),savedRows=readRecords(actualSource);
+  const expected = normalize(priorRows), actual = normalize(savedRows);
+  const byId=rows=>new Map(rows.map(r=>[r.head.id,r.atom]));
+  const prior=byId(priorRows),saved=byId(savedRows);
+  for(const [id,row] of expected){
+    const target=actual.get(id);
+    if(row.type!=='COMPONENT'||target?.type!=='COMPONENT'||prior.get(id)?.attrs?.DeviceName!==null||
+       !saved.get(id)?.attrs?.DeviceName||target.atom.attrs?.DeviceName!==null)continue;
+    const attrs=priorRows.filter(r=>r.head.type==='ATTR'&&r.atom.parentId===id);
+    if(![['Add into BOM','no'],['Convert to PCB','yes'],['Supplier Part','']].every(([key,value])=>
+       attrs.some(r=>r.atom.key===key&&r.atom.value===value)))continue;
+    for(const x of [row,target])if(x.atom.attrs.isSwitchClose===false){
+      x.atom.attrs={...x.atom.attrs};delete x.atom.attrs.isSwitchClose;
+    }
+  }
   const findings = [];
   for (const [id, record] of expected) {
     if (!actual.has(id)) findings.push({ id, kind: 'missing' });

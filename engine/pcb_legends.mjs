@@ -66,3 +66,41 @@ export async function applyLegends({source,snapshot,legends,run,canonical}){
   throw e;
  }
 }
+
+import {checkPadLegends,legendGeometry} from './pcb_pad_legend.mjs';
+export function compilePadLegends(source,snapshot,plan){
+ const policy={...plan.policy,stage:'routed'},records=readRecords(source);
+ const before={...snapshot,silkPaths:legendGeometry(records)};
+ if(before.silkPaths.length||before.markingBoxes?.length||records.some(r=>r.head.type==='STRING'))throw Error('Existing free silk requires separate review');
+ const {strokes}=checkPadLegends(before,policy.padLegends,policy.viaLandGap?.mask?.expansionByPadMil,policy.bareTerminals);
+ if(strokes.length>160)throw Error('Split large marking operation');
+ const candidate={...before,silkPaths:strokes};
+ return {source,snapshot:candidate,policy,report:judgePcbPlacement(candidate,policy),
+  baselineReport:judgePcbPlacement(before,policy),padLegends:strokes};
+}
+export async function applyPadLegends({source,strokes,run,canonical}){
+ const read=()=>run('return await eda.sys_FileManager.getDocumentSource();');
+ if(canonical(await read())!==canonical(source))throw Error('Changed before pad legend group');
+ const group=await run('if(!eda.sys_Environment.isOnlineMode())return null;return await eda.pcb_Document.beginCommandGroup("Terminal markings");');
+ if(!group?.groupId)throw Error('Missing pad legend group');
+ const id=JSON.stringify(group.groupId);
+ try{
+  for(let i=0;i<strokes.length;i+=10){
+   const part=strokes.slice(i,i+10);
+   const count=await run('let count=0;for(const s of '+JSON.stringify(part)+'){const p=eda.pcb_MathPolygon.createPolygon(s.path);if(!p||!await eda.pcb_PrimitivePolyline.create("",s.layerId,p,s.width,false))break;count++;}return count;');
+   if(count!==part.length)throw Error('Pad legend creation failed at '+(i+count));
+  }
+  const actual=await read(),rows=readRecords(actual),paths=legendGeometry(rows);
+  const ids=new Set(paths.map(t=>t.id));
+  const stripped=rows.filter(r=>!(r.head.type==='POLY'&&ids.has(r.head.id))).map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)).join('|\n');
+  const keys=a=>a.map(t=>JSON.stringify([t.layerId,t.width,t.path])).sort();
+  const expected=keys(strokes),got=keys(paths);
+  if(ids.size!==strokes.length||canonical(stripped)!==canonical(source)||JSON.stringify(expected)!==JSON.stringify(got))
+   throw Error('Pad legend readback mismatch '+JSON.stringify([paths.length,expected.find(k=>!got.includes(k)),got.find(k=>!expected.includes(k))]));
+  if(!await run('return await eda.pcb_Document.commitCommandGroup('+id+');'))throw Error('Legend group commit failed');
+  return actual;
+ }catch(e){
+  if(!await run('return await eda.pcb_Document.rollbackCommandGroup('+id+');')||canonical(await read())!==canonical(source))throw Error('Pad legend rollback differs after '+e.message);
+  throw e;
+ }
+}

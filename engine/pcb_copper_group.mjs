@@ -1,8 +1,12 @@
+import {compareSolids,createSolidRegions} from './pcb_solid_transaction.mjs';
 import {checkGroupSource} from './pcb_group_placement.mjs';
 import {readRecords,stableSourceContent} from './source_transaction.mjs';
 import {canonicalPcbSource} from './pcb_layout_compile.mjs';
 import {checkNativeFill} from './pcb_copper_compile.mjs';
-import {flattenPcbDrc} from './pcb_placement_qc.mjs';
+import {flattenPcbDrc,viaDrills} from './pcb_placement_qc.mjs';
+import {captureRatlines} from './pcb_ratline_readback.mjs';
+import {bindPlaneFillEnds} from './pcb_plane_tree.mjs';
+import {detailedPcbFindings} from './editor_checks.mjs';
 import {nativePlacement,nativeConnection,bindNativeRows} from './pcb_catalog_swap.mjs';
 import {readComponentGeometryCode} from './pcb_live_snapshot.mjs';
 
@@ -65,10 +69,32 @@ export function removedResidue(source,current,remove){
  }
  return extra;
 }
-export async function applyCopperGroup({source,plan,target,run,log,delta=null,verifySwap}){
+export function checkPendingTerminals(pending,actual,plane){
+ const ids=new Set(pending.map(f=>f.obj1));
+ const ends=new Set(plane?.copperEnds);
+ const onPlane=f=>ends.has(f.obj1)&&['Via','Fill Region'].includes(f.obj1Type)&&
+   pending.some(p=>p.obj1===f.obj1&&p.obj1Type===f.obj1Type)&&ends.delete(f.obj1);
+ if(!Array.isArray(actual)||actual.some(f=>f.ruleName!=='Common'||f.errorType!=='No Connection'||f.obj2||
+   !(['TH Pad','SMD Pad'].includes(f.obj1Type)||onPlane(f))||!ids.delete(f.obj1))||ends.size||
+   plane&&ids.size)
+  throw Error('New native finding or incomplete scheduled net');
+}
+// Retain editor-assigned IDs only after proving every original record and new region.
+export function bindPowerEntry(source,target,actual,regions){
+ const original=new Set(readRecords(source).map(r=>r.head.id));
+ const placed=readRecords(actual).filter(r=>r.head.type==='FILL'&&!original.has(r.head.id));
+ const ids=placed.map(r=>r.head.id);
+ if(new Set(ids).size!==regions.length)throw Error('Missing or duplicate region ID');
+ const core=rows=>serialize(rows.filter(r=>!['VIA','LINE','POUR','POURED'].includes(r.head.type)));
+ const verify=s=>compareSolids(source,core(readRecords(s)),{remove:[],regions},
+   readRecords(s).filter(r=>r.head.type==='FILL'&&!original.has(r.head.id)).map(r=>r.head.id),canonicalPcbSource);
+ verify(actual);verify(target);
+ return serialize([...readRecords(target).filter(r=>r.head.type!=='FILL'||original.has(r.head.id)),...placed]);
+}
+export async function applyCopperGroup({source,plan,target,run,log,delta=null,verifySwap,pending,plane,before}){
  const read=()=>run('return await eda.sys_FileManager.getDocumentSource();');
  let rows=readRecords(target);
- const baseline=delta?source:serialize(rows.filter(r=>!['LINE','VIA','POUR'].includes(r.head.type)));
+ const baseline=delta||plan.entry?source:serialize(rows.filter(r=>!['LINE','VIA','POUR'].includes(r.head.type)));
  if(canonicalPcbSource(await read())!==canonicalPcbSource(source))throw Error('Concurrent change before stack');
  const stack=await read();
  if(canonicalPcbSource(stack)!==canonicalPcbSource(baseline)){
@@ -81,6 +107,20 @@ export async function applyCopperGroup({source,plan,target,run,log,delta=null,ve
  if(delta?.swap)log('command-group',group);
  const id=JSON.stringify(group.groupId);
  const drc=async stage=>{
+  if(pending&&stage==='fill'){
+   const findings=detailedPcbFindings(JSON.parse(await run('return JSON.stringify(await eda.pcb_Drc.checkDetailed({includeGroups:false}));')));
+   log(stage,findings);
+   if(plane&&before&&findings.some(f=>f.obj1Type==='Fill Region'&&!plane.copperEnds.includes(f.obj1))){
+    const updated=await read(),records=readRecords(updated);
+    const ratlines=await captureRatlines(before.document,run);
+    const current={...before,ratlines,viaDrills:viaDrills(records),drc:{verified:true,findings}};
+    const bound=bindPlaneFillEnds(before,source,current,updated);
+    log('plane-marker-proof',{ratlines,changes:bound.flatMap((f,i)=>f.obj1===findings[i].obj1?[]:
+      [{previous:f.obj1,current:findings[i].obj1}])});
+    return checkPendingTerminals(pending,bound,plane);
+   }
+   return checkPendingTerminals(pending,findings,plane);
+  }
   const raw=await run('return await eda.pcb_Drc.check(true,true,true);');
   if(!Array.isArray(raw))throw Error('Missing DRC');
   const findings=flattenPcbDrc(raw);log(stage,findings);
@@ -88,6 +128,14 @@ export async function applyCopperGroup({source,plan,target,run,log,delta=null,ve
  };
  let committed=false;
  try{
+  if(plan.entry){
+   const {regions,stitches}=plan.entry;
+   const ids=await createSolidRegions(run,regions),actual=await read();
+   compareSolids(source,actual,{remove:[],regions},ids,canonicalPcbSource);
+   target=bindPowerEntry(source,target,actual,regions);
+   rows=readRecords(target);
+   plan={...plan,vias:[...stitches,...plan.vias]};
+  }
   if(delta){
    let routedBase=source;
    if(delta.swap){
@@ -144,8 +192,20 @@ export async function applyCopperGroup({source,plan,target,run,log,delta=null,ve
    for(const {id,pose} of delta.repair||[]){
     if(!await run('return !!await eda.pcb_PrimitiveLine.modify('+JSON.stringify(id)+','+JSON.stringify(pose)+');'))throw Error('Track restoration rejected '+id);
    }
+   if(delta.reliefs){
+    const obsolete=delta.reliefs.filter(t=>!t.added).map(t=>t.id);
+    const ids=await createSolidRegions(run,delta.reliefs.map(t=>t.region));
+    if(new Set(ids).size!==delta.reliefs.length||ids.some(t=>!t||rows.some(r=>r.head.id===t))||
+       !await run('return !!await eda.pcb_PrimitiveFill.delete('+JSON.stringify(obsolete)+');'))
+     throw Error('Copper relief rejected');
+    for(const [i,{id:key}] of delta.reliefs.entries()){
+     const row=rows.find(r=>r.head.type==='FILL'&&r.head.id===key);
+     row.head.id=ids[i];
+    }
+    target=serialize(rows);
+   }
    for(let i=0;i<delta.moved.length;i+=8){
-    const ok=await run('for(const p of '+JSON.stringify(delta.moved.slice(i,i+8))+'){if(!await eda.pcb_PrimitiveComponent.modify(p.id,{x:p.x,y:p.y,...(p.rotation==null?{}:{rotation:p.rotation})}))return p.id;if(!await eda.pcb_PrimitiveAttribute.modify(p.attr,{x:p.ax,y:p.ay,...(p.angle==null?{}:{rotation:p.angle,alignMode:3})}))return p.attr;}return true;');
+    const ok=await run('for(const p of '+JSON.stringify(delta.moved.slice(i,i+8))+'){if(!await eda.pcb_PrimitiveComponent.modify(p.id,{x:p.x,y:p.y,...(p.layer==null?{}:{layer:p.layer}),...(p.rotation==null?{}:{rotation:p.rotation})}))return p.id;if(!await eda.pcb_PrimitiveAttribute.modify(p.attr,{x:p.ax,y:p.ay,...(p.angle==null?{}:{rotation:p.angle,alignMode:3})}))return p.attr;}return true;');
     if(ok!==true)throw Error('Translation rejected '+ok);
    }
   }

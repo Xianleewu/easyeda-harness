@@ -33,3 +33,28 @@ export async function restoreDocument(eda, target, {attempts=10, pause=()=>new P
   }
   throw Error('Original document and project identity not restored');
 }
+// The tab list omits newly imported boards until their first open.
+export async function focusProjectPcb(eda,target,restore) {
+  const p=await eda.dmt_Project.getCurrentProjectInfo();
+  const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if(!target?.uuid||!target.parentProjectUuid||target.documentType!==3||
+     !eda.sys_Environment.isOnlineMode()||p?.uuid!==target.parentProjectUuid||
+     d?.parentProjectUuid!==p.uuid||
+     (await eda.dmt_Board.getAllBoardsInfo()).filter(b=>b.pcb?.uuid===target.uuid).length!==1)
+    throw Error('Expected a unique PCB in the current online project');
+  return restore(eda,target);
+}
+
+// Navigation is session-only. A cloud comparison alone cannot protect other
+// tabs, a different active board, or an edit made during that comparison.
+export function assertPcbSwitch(state,from,target,comparison,destinationType=3) {
+  const tabs=state?.documents;
+  if(!state?.ok||!Array.isArray(tabs)||tabs.length!==1||!tabs[0]?.active||
+     tabs[0].type!=='pcb'||!from?.uuid||from.documentType!==3||tabs[0].uuid!==from.uuid||
+     !from.parentProjectUuid||state.project?.uuid!==from.parentProjectUuid||
+     ['dirty','modified','unsaved','isModified','isDirty'].some(k=>tabs[0][k])||
+     tabs[0].saved===false||tabs[0].isSaved===false||comparison?.pass!==true)
+    throw Error('Switch blocked: single unchanged cloud-matched PCB required');
+  if(![1,3].includes(destinationType)||!target?.uuid||target.documentType!==destinationType||!target.parentProjectUuid)
+    throw Error('Switch blocked: expected a bound destination for the requested document type');
+}

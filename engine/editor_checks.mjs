@@ -113,3 +113,16 @@ export async function taskStatus(id) {
   if(data?.taskId!==id) throw Error('Gateway task identity mismatch');
   return {taskId:id,state:data.state,status:data.result?.status,lateResultAvailable:data.result?.status==='ok'};
 }
+
+// Capture existing client evidence before another check can replace it.
+export async function lastPcbDrc(eda, uuid, project) {
+  const assertActive=async()=>{
+    const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+    if(!uuid || !project || doc?.documentType!==3 || doc.uuid!==uuid || doc.parentProjectUuid!==project)
+      throw Error('PCB changed during DRC inspection');
+  };
+  await assertActive();
+  const result=await eda.pcb_Drc.getDrcResult();
+  await assertActive();
+  return {uuid,project,source:'last-check',result};
+}

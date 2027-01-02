@@ -756,6 +756,21 @@ test('T-FUNCTIONAL requires declared intent and reports unresolved relation pins
 	assert.ok(checkFunctionalTopology(model,{nets:{P1:{1:'N'}},profiles,requireEvidence:true}).deviations.some(d=>d.kind==='functional-topology-endpoint-missing'&&d.ref==='P1'&&d.pin==='2'));
 });
 
+test('T-FUNCTIONAL bounds symmetric tolerances without treating a signed number as a tolerance',()=>{
+	const part={id:'p',designator:'R3',x:9,y:12,attrs:[{key:'Tolerance',value:'±2%'}],pins:[]};
+	const limit={max:0.5,unit:'%',symmetric:true};
+	const profiles=[{id:'cell',components:[{ref:'R3',attributeRanges:{Tolerance:limit}}]}];
+	const check=()=>checkFunctionalTopology({components:[part]},{nets:{},profiles});
+	assert.ok(check().deviations.some(d=>d.kind==='functional-attribute-out-of-range'&&d.got===2&&d.x===9&&d.y===12&&d.primitiveId==='p'));
+	for(const v of ['±0.5%', '± .25 %']){part.attrs[0].value=v;assert.equal(check().conform,true);}
+	for(const v of ['-2%', '0.4%', '±-2%', '±0.5V', '±0.3% extra','']){part.attrs[0].value=v;assert.equal(check().conform,false);}
+	part.attrs[0].value='±10ppm/℃';Object.assign(limit,{unit:'ppm/℃',max:10});
+	assert.equal(check().conform,true);
+	delete limit.max;limit.min=0;assert.equal(check().conform,false);
+	limit.max=10;limit.symmetric=false;assert.equal(check().conform,false);
+	limit.symmetric='true';part.attrs[0].value='10ppm/℃';assert.equal(check().conform,false);
+});
+
 test('T-FUNCTIONAL validates actual numeric ratings with units and closed bounds',()=>{
 	const part={designator:'C9',attrs:[{key:'Rating',value:'10V'}],pins:[]},model={components:[part]};
 	const spec={ref:'C9',attributeRanges:{Rating:{min:18,max:50,unit:'V'}}};
@@ -1289,4 +1304,37 @@ test('explicit passive bindings distinguish a blank source from a resolved cache
 test('functional exclusions identify the physical instance and position',()=>{
  const r=checkFunctionalTopology({components:[{id:'part',designator:'A1',x:10,y:20}]},{nets:{},profiles:[{id:'sub',excludedRefs:['A1']}]});
  assert.deepEqual(r.deviations.find(d=>d.kind==='functional-excluded-part'),{id:'sub',kind:'functional-excluded-part',ref:'A1',primitiveId:'part',x:10,y:20});
+});
+
+test('empty adjacency profiles use declared token distances for nearby and remote support parts',()=>{
+ for(const x of [-55,-400]){
+  const cap={designator:'C1',bbox:{minX:x-5,maxX:x+5,minY:0,maxY:20},pins:[{num:'1',x,y:20},{num:'2',x,y:0}]};
+  const model={components:[mkU1(),cap],wires:[{line:[x,20,0,20]}]};
+  const standard=checkAdjacency(model,{nets:adjNets});
+  assert.equal(standard.conform,x===-55);
+  assert.deepEqual(checkAdjacency(model,{nets:adjNets,adjacency:[]}),standard);
+ }
+});
+
+test('T-NOTHRU reports the drawn flag body independently of its shaft',()=>{
+ const flag={type:'netflag',id:'flag',net:'A',x:30,y:50,bbox:{minX:20,maxX:40,minY:30,maxY:40}};
+ const wires=[{id:'path',net:'B',line:[0,15,0,35,60,35]},{id:'stub',net:'A',line:[30,60,30,50]}];
+ const d=checkNoThru({components:[],netflags:[flag],wires}).deviations;
+ assert.equal(d.length,1);
+ assert.equal(d[0].kind,'wire-through-flag-body');
+ assert.equal(d[0].wireId,'path');
+ assert.deepEqual(d[0].at,[30,35]);
+ const edge={id:'edge',net:'B',line:[20,0,20,60]};
+ assert.equal(checkNoThru({components:[],netflags:[flag],wires:[edge]}).deviations.length,0);
+});
+
+import {isCapacitorBankPart} from './token_conformance.mjs';
+test('two numeric terminals alone do not make a connector a bypass capacitor',()=>{
+ const part={designator:'CN42',pins:['1','2'].map(num=>({num,name:num})),attrs:[
+  {key:'Supplier Footprint',value:'0402'},{key:'Value',value:'2.2 nF'},{key:'Name',value:'={Value}'}]};
+ assert.ok(isCapacitorBankPart(part));
+ for(const patch of [{pins:[part.pins[0],part.pins[0]]},{pins:[part.pins[0],{name:'shield',num:'2'}]},
+  {attrs:part.attrs.slice(1)},{attrs:part.attrs.filter(a=>a.key!=='Value')},{designator:'J9'}]){
+  assert.equal(isCapacitorBankPart({...part,...patch}),false);
+ }
 });

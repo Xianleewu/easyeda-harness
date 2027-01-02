@@ -4,6 +4,7 @@ import { readRecords } from './source_transaction.mjs';
 import { localGeom, placeGeom } from './local_geom.mjs';
 import { calibrateFont } from './source_labels.mjs';
 import { recoverConnectivity } from './connectivity_recover.mjs';
+import {isDeepStrictEqual} from 'node:util';
 
 function indexSource(source) {
   const records=readRecords(source),byId=new Map(),attrs=new Map(),lines=new Map();
@@ -59,17 +60,32 @@ function textBox(atom,font,donor,resolve=()=>undefined){
   return{minX,minY,maxX:minX+w,maxY:minY+h};
 }
 
-const LIVE_ENRICHED_ATTR_KEYS=new Set(['Supplier Footprint','Power(Watts)','Tolerance','Footprint','Name','Value','Manufacturer Part','Supplier Part','Voltage Rating']);
+const LIVE_ENRICHED_ATTR_KEYS=new Set(['LCSC Part Name','Supplier Footprint','Power(Watts)','Tolerance','Footprint','Name','Value','Manufacturer Part','Supplier Part','Voltage Rating']);
 
 function candidateAttrs(index,id,donor,font,baselineIndex,resolvedAttrs={},captionSource=null,replacement=null){
   const donorByKey=new Map((donor?.attrs||[]).map(a=>[a.key,a]));
-  const resolve=key=>Object.hasOwn(resolvedAttrs,key)?resolvedAttrs[key]:donorByKey.get(key)?.value;
   const sourceAttrs=index.attrs.get(id)||[];
+  const resolve=key=>sourceAttrs.find(r=>r.atom.key===key)?.atom.value??
+    (Object.hasOwn(resolvedAttrs,key)?resolvedAttrs[key]:donorByKey.get(key)?.value);
   const originalAttrs=baselineIndex?.attrs.get(donor?.id||id)||[];
   const out=sourceAttrs.map(r=>{
     const a=r.atom;
     let d=donorByKey.get(a.key);
     let original=originalAttrs.find(s=>s.atom.key===a.key)?.atom;
+    // A reference can change its rendered length while the expression stays
+    // byte-identical. Never reuse a measured box after its dependency changes.
+    const ref=a.valueVisible && /^=\{([^{}]+)\}$/.exec(original?.value??'')?.[1];
+    if(ref && d?.value===original.value){
+      const prior=donorByKey.get(ref)?.value;
+      const fields=originalAttrs.filter(r=>r.atom.key===ref);
+      const current=sourceAttrs.filter(r=>r.atom.key===ref);
+      if(a.value===original.value && (resolve(ref)!==prior ||
+          fields.length!==current.length || current.length>1 ||
+          (fields[0]?.atom.value!=null && current[0]?.atom.value==null))){
+        if(font.requireRendered)throw Error('VISIBLE_TEXT_RENDERED_GEOMETRY_UNKNOWN: '+JSON.stringify({id,key:a.key,ref,before:prior,after:resolve(ref)}));
+        d=undefined;
+      }
+    }
     // A catalog replacement can change the literal specification on an
     // existing symbol. Use only the measured caption of the exact new part.
     if(replacement&&a.key==='Specification'&&a.valueVisible===true&&original?.value!==a.value){
@@ -110,6 +126,10 @@ function candidateAttrs(index,id,donor,font,baselineIndex,resolvedAttrs={},capti
   const beforeAttrs=baselineIndex?.attrs.get(beforeId)||[];
   const sameLibraryIdentity=['Symbol','Device'].every(key=>attrValue(index,id,key)===attrValue(baselineIndex,beforeId,key));
   if(sameLibraryIdentity)for(const key of LIVE_ENRICHED_ATTR_KEYS){
+    if(key==='LCSC Part Name'&&!['Device','Symbol','Supplier Part'].every(k=>{
+      const value=attrValue(index,id,k);
+      return Boolean(value)&&value===attrValue(baselineIndex,beforeId,k);
+    }))continue;
     const sourceAttr=sourceAttrs.find(r=>r.atom.key===key),beforeAttr=beforeAttrs.find(r=>r.atom.key===key);
     const inherited=donorByKey.get(key);
     if(!inherited)continue;
@@ -125,7 +145,8 @@ function candidateAttrs(index,id,donor,font,baselineIndex,resolvedAttrs={},capti
 		const sourceAttr=sourceAttrs.find(r=>r.atom.key===key),target=out.find(a=>a.key===key);
 		if(target){
 			if(sourceAttr?.atom.value==null)target.value=value;
-			target.bbox=sourceAttr?textBox({...sourceAttr.atom,value:sourceAttr.atom.value??value},font,donorByKey.get(key),resolve):target.bbox;
+			if(sourceAttr&&sourceAttr.atom.value==null)
+				target.bbox=textBox({...sourceAttr.atom,value},font,donorByKey.get(key),resolve);
 		}else out.push({key,value,keyVisible:false,valueVisible:false,x:null,y:null,rotation:0,bbox:null});
 	}
   return out;
@@ -278,6 +299,17 @@ export function predictSourceCandidate(candidateSource,{baselineSource,baselineG
     if(componentTypes[r.head.id]==='sheet')continue;
     const designator=attrValue(after,r.head.id,'Designator');
     const globalNet=attrValue(after,r.head.id,'Global Net Name');
+    // Preserve a library-resolved flag or port only for the exact untouched
+    // instance. An absent or changed source child invalidates the measurement.
+    const liveFlag=baseFlags.get(r.head.id),original=before.byId.get(r.head.id);
+    if(!designator&&(!globalNet||globalNet===liveFlag?.net)&&original&&liveFlag?.net&&liveFlag.bbox&&
+       ['netport','netflag'].includes(liveFlag.type)&&componentTypes[r.head.id]===liveFlag.type&&
+       (!liveFlag.nameVisible||liveFlag.nameBox)&&liveFlag.x===r.atom.x&&liveFlag.y===-r.atom.y&&
+       isDeepStrictEqual(original.atom,r.atom)&&
+       isDeepStrictEqual(before.attrs.get(r.head.id)?.map(a=>[a.head.id,a.atom]),after.attrs.get(r.head.id)?.map(a=>[a.head.id,a.atom]))){
+      netflags.push(structuredClone(liveFlag));
+      continue;
+    }
     if(!designator&&!globalNet){donorFailures.push({id:r.head.id,kind:'component-role-unknown'});continue;}
     const key=donorKey(after,r),caption=globalNet&&flagCaption(after,r.head.id);
     const sameFlag=baseFlags.get(r.head.id);
@@ -419,9 +451,29 @@ export function predictSourceCandidate(candidateSource,{baselineSource,baselineG
   // Recovered names complete newly added unnamed branches; existing source wire
   // identities retain their authoritative baseline names above.
   const pinToNet=connectivity.recovered;
+  // A multi-bend unnamed root can have interior segments without any pins.
+  // Keep the connected run intact for the cell and crossing judges. Never
+  // propagate through a gap, a bare crossing, or into another WIRE root.
+  const runs=new Map();
   for(const w of wires)if(!w.net){
-    for(const c of components)for(const p of c.pins||[])if(pinToNet[c.designator]?.[p.num]&&
-      ((p.x===w.line[0]&&p.y===w.line[1])||(p.x===w.line[2]&&p.y===w.line[3])))w.net=pinToNet[c.designator][p.num];
+    const root=w.id.split('#')[0];
+    if(!runs.has(root))runs.set(root,new Set());
+    runs.get(root).add(w);
+  }
+  const touches=(a,b)=>pointOnSegment(a[0],a[1],b)||pointOnSegment(a[2],a[3],b);
+  for(const pending of runs.values())while(pending.size){
+    const run=[pending.values().next().value],names=new Set();
+    pending.delete(run[0]);
+    for(const w of run){
+      for(const c of components)for(const p of c.pins||[]){
+        const name=pinToNet[c.designator]?.[p.num];
+        if(name&&pointOnSegment(p.x,p.y,w.line))names.add(name);
+      }
+      for(const other of pending)if(touches(w.line,other.line)||touches(other.line,w.line)){
+        pending.delete(other);run.push(other);
+      }
+    }
+    if(names.size===1)for(const w of run)w.net=[...names][0];
   }
   return{model,nets:connectivity.nets,evidence:{sourceDerived:true,connectivity:{pass:true,mismatches:[]}}};
 }

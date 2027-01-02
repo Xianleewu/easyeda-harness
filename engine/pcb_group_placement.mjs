@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {readRecords,stableSourceContent} from './source_transaction.mjs';
 import {canonicalPcbSource} from './pcb_layout_compile.mjs';
 
@@ -33,7 +34,7 @@ export function checkGroupSource(before,expected,actual){
  return {pass:canonicalPcbSource(corrected)===canonicalPcbSource(expected),corrected};
 }
 
-export async function applyPcbGroup({source,target,run,diagnose,onlyAttributes=false}){
+export async function applyPcbGroup({source,target,run,diagnose,onlyAttributes=false,sideChange,retireRouting,relocateLocked}){
  const records=readRecords(target),old=new Map(readRecords(source).map(r=>[r.head.id,r]));
  const byType=t=>records.filter(r=>r.head.type===t);
  const outlines=byType('POLY').filter(r=>r.atom.layerId===11);
@@ -43,6 +44,11 @@ export async function applyPcbGroup({source,target,run,diagnose,onlyAttributes=f
  const outline=outlines[0],ops=[];
  for(const {head,atom:a} of [...byType('COMPONENT'),...byType('ATTR')]){
   if(head.type==='ATTR'&&a.key!=='Designator')continue;
+  if(sideChange){
+   if(head.type==='COMPONENT'&&head.id===sideChange)ops.push(['Component',head.id,{layer:a.layerId,rotation:a.angle,x:a.x,y:a.y}]);
+   if(head.type==='ATTR'&&a.parentId===sideChange)ops.push(['Attribute',head.id,{x:a.x,y:a.y,rotation:a.angle,alignMode:3}]);
+   continue;
+  }
   if(onlyAttributes){
    const prev=old.get(head.id)?.atom;
    if(head.type!=='ATTR'||(prev?.x===a.x&&prev?.y===a.y))continue;
@@ -50,17 +56,45 @@ export async function applyPcbGroup({source,target,run,diagnose,onlyAttributes=f
    ops.push(['Attribute',head.id,{x:a.x,y:a.y}]);
    continue;
   }
-  if(!old.has(head.id)||a.locked||![a.x,a.y,a.angle].every(Number.isFinite))throw Error('Invalid placement '+head.id);
-  ops.push([head.type==='ATTR'?'Attribute':'Component',head.id,{x:a.x,y:a.y,rotation:a.angle,...(head.type==='ATTR'?{alignMode:3}:{})}]);
+  const prev=old.get(head.id)?.atom;
+  // Preserve unchanged locked components during incremental placement.
+  // Still re-anchor a label if its owner moves under a stationary label.
+  if(head.type==='COMPONENT'&&isDeepStrictEqual(prev,a))continue;
+  if(head.type==='ATTR'&&isDeepStrictEqual(prev,a)&&
+    isDeepStrictEqual(old.get(a.parentId)?.atom,records.find(r=>r.head.id===a.parentId)?.atom))continue;
+  const relock=head.type==='COMPONENT'&&a.locked&&prev?.locked&&(relocateLocked??retireRouting?.relocateLocked)?.some(
+   p=>p.id===head.id&&p.x===prev.x&&p.y===prev.y&&p.layer===prev.layerId&&p.reason?.trim());
+  if(!prev||(a.locked&&!relock)||![a.x,a.y,a.angle].every(Number.isFinite))throw Error('Invalid placement '+head.id);
+  if(relock)ops.push(['Component',head.id,{primitiveLock:false}]);
+  const hide=head.type==='ATTR'&&a.valueVisible===false&&prev.valueVisible;
+  const layer=head.type==='COMPONENT'&&a.layerId!==prev.layerId?{layer:a.layerId}:{};
+  const reveal=head.type==='ATTR'&&a.valueVisible&&!old.get(head.id).atom.valueVisible;
+  ops.push([head.type==='ATTR'?'Attribute':'Component',head.id,{...layer,x:a.x,y:a.y,rotation:a.angle,...(hide?{valueVisible:false}:{}),...(head.type==='ATTR'?{alignMode:3}:{}),...(reveal?{valueVisible:true}:{})}]);
+  if(relock)ops.push(['Component',head.id,{primitiveLock:true}]);
  }
+ if(sideChange&&ops.length!==2)throw Error('Expected one side change and one label');
  const read=()=>run('return await eda.sys_FileManager.getDocumentSource();');
  const group=await run('const src=await eda.sys_FileManager.getDocumentSource();if(('+stableSourceContent.toString()+')(src)!=='+JSON.stringify(stableSourceContent(source))+')return null;return await eda.pcb_Document.beginCommandGroup("PCB placement");');
  if(!group?.groupId)throw Error('PCB command group unavailable or source changed');
  const id=JSON.stringify(group.groupId);
  let committed=false;
  try{
+  if(retireRouting){
+   const targetIds=new Set(records.map(r=>r.head.id));
+   for(const {type,id} of retireRouting.objects)
+    if(targetIds.has(id)||old.get(id)?.head.type!==type)throw Error('Unexpected removal target '+id);
+   // Derived pour and teardrop geometry must disappear with their parent
+   // copper. The exact candidate comparison rejects any remnants.
+   for(const api of ['Line','Via','Pour','Pad','String','Fill']){
+    const ids=retireRouting.objects.filter(r=>r.type===api.toUpperCase()).map(r=>r.id);
+    // Partial line removal can merge segments and invalidate later IDs.
+    if(ids.length>2048)throw Error('Split large removal by complete nets');
+    if(ids.length&&!await run('return !!await eda.pcb_Primitive'+api+'.delete('+JSON.stringify(ids)+');'))
+      throw Error('Grouped routing removal rejected: '+api);
+   }
+  }
   const action=create?'create("",11,shape,'+JSON.stringify(outline.atom.width)+',false)':'modify('+JSON.stringify(outline.head.id)+',{polygon:shape})';
-  const line=onlyAttributes||await run('const shape=eda.pcb_MathPolygon.createPolygon('+JSON.stringify(outline.atom.path)+');return !!shape && !!await eda.pcb_PrimitivePolyline.'+action+';');
+  const line=onlyAttributes||sideChange||isDeepStrictEqual(original[0]?.atom,outline.atom)||await run('const shape=eda.pcb_MathPolygon.createPolygon('+JSON.stringify(outline.atom.path)+');return !!shape && !!await eda.pcb_PrimitivePolyline.'+action+';');
   if(!line)throw Error('PCB outline rejected');
   for(let i=0;i<ops.length;i+=16){
    const r=await run('for(const [type,id,pose] of '+JSON.stringify(ops.slice(i,i+16))+'){try{const changed=type==="Attribute"?await eda.pcb_PrimitiveAttribute.modify(id,pose):await eda.pcb_PrimitiveComponent.modify(id,pose);if(!changed)return id;}catch(e){return id+" "+String(e).slice(0,120);}}return true;');

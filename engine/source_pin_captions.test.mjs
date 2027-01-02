@@ -124,3 +124,16 @@ test('measured rotated pin number keeps identity and rejects changed text and mi
  label.value='changed';assert.throws(run,/Unverified native/);
  geometry.components[0].pins[0].labels=[];assert.throws(run,/measured caption/);
 });
+
+test('a new no-connect marker and measured number clearance can be projected together', async()=>{
+ const {planMarkerClearance}=await import('./source_pin_captions.mjs');
+ const {pins,opts,project}=fixture(0,8);
+ pins[0].noConnected=true;
+ pins[0].labels[0].bbox.minX=52;
+ const plan=planMarkerClearance([],{...opts});
+ pins[0].noConnected=false;
+ assert.throws(()=>project(plan),/without marker/);
+ plan.add.push({head:{type:'ATTR',id:'marker'},atom:{key:'NO_CONNECT',parentId:'p0',value:'yes'}});
+ assert.equal(project(plan).size,1);
+ assert.equal(pins[0].noConnected,false);
+});

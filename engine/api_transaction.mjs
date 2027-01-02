@@ -48,7 +48,13 @@ export function persistSuccessfulTokenEvidence(file,evidence,{gate}={}) {
 
 export async function runApiTransaction(planFile,{outDir,documentUuid,windowId='',repo,receiptPath,contextPath}={}){
   if(!planFile)throw Error('wf api requires a plan module');
-  const {default:factory,reviewCopy,workingCopy,reviewBoard,blankSheet}=await import(pathToFileURL(path.resolve(planFile)).href);
+  const {default:factory,reviewCopy,workingCopy,reviewBoard,blankSheet,pageOperation,projectLands}=await import(pathToFileURL(path.resolve(planFile)).href);
+  if(projectLands){const {applyProjectLands}=await import("./project_lands.mjs");return applyProjectLands(projectLands,{outDir,documentUuid,windowId,repo,receiptPath,contextPath});}
+  if(pageOperation){
+    if(factory||reviewCopy||workingCopy||reviewBoard||blankSheet)throw Error('Page management requires a standalone plan');
+    const {nativePage}=await import('./page_transaction.mjs');
+    return nativePage(pageOperation,{outDir,documentUuid,windowId,repo,receiptPath,contextPath});
+  }
   if(blankSheet){
     if(factory||reviewCopy||workingCopy||reviewBoard)throw Error('Sheet setup requires a standalone plan');
     const {prepareBlankSheet}=await import('./blank_sheet.mjs');

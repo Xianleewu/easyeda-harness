@@ -207,7 +207,7 @@ export function pcbWriteGuard(doc) {
     active.tabId!==${JSON.stringify(doc.tabId)})throw Error('PCB identity changed');`;
 }
 
-export async function syncPcbFromSchematic({ gateway=false,native=false, pcbUuid, outDir, windowId = '', repo, receiptPath, contextPath, tokenEvidencePath, footprintMapPath = '' } = {}) {
+export async function syncPcbFromSchematic({ netlistDrc=null,gateway=false,native=false, pcbUuid, outDir, windowId = '', repo, receiptPath, contextPath, tokenEvidencePath, footprintMapPath = '' } = {}) {
 	if (!pcbUuid) throw new Error('pcb-sync requires --pcb <uuid>');
 	mkdirSync(outDir, { recursive: true });
 	const schematic = (await executeCode(SCHEMATIC_INVENTORY, { windowId, timeoutMs: 40000 })).result;
@@ -246,7 +246,12 @@ export async function syncPcbFromSchematic({ gateway=false,native=false, pcbUuid
             if(before.document.parentProjectUuid!==schematic.document.parentProjectUuid)throw Error('PCB project changed');
             const delta=verifyPcbImport(schematic.components,before.components);
             result={mode:'native-import',before:delta.deviations.length};
-            if(!delta.pass){
+            if(netlistDrc){
+                const evidence=JSON.parse(readFileSync(netlistDrc,'utf8'));
+                requireNetlistMismatch(before,evidence,readFileSync(evidence.sourceArtifact,'utf8'));
+                result.reason='native-netlist-drc';
+            }
+            if(!delta.pass||netlistDrc){
                 if(gateway){
                   const current=(await executeCode(PCB_INVENTORY,{windowId,timeoutMs:20000})).result;
                   if(current.document?.tabId!==before.document.tabId||current.document.parentProjectUuid!==before.document.parentProjectUuid||
@@ -321,4 +326,14 @@ export async function syncPcbFromSchematic({ gateway=false,native=false, pcbUuid
 	} finally {
 		if (initialTab) await activateTabAndPoll(initialTab, schematic.document.uuid, 1, { windowId, timeoutMs: 30000 }).catch(()=>{});
 	}
+}
+
+// Pin membership alone misses native import findings after a property edit.
+export function requireNetlistMismatch(before,evidence,source){
+ const d=before.document;
+ if(!d?.uuid||!d.parentProjectUuid||d.documentType!==3||evidence.document?.uuid!==d.uuid||
+    evidence.document.parentProjectUuid!==d.parentProjectUuid||evidence.document.documentType!==3||
+    !source||stableSourceContent(source)!==stableSourceContent(before.source)||
+    !evidence.drc?.findings?.some(x=>x.errorType==='Netlist Error'&&x.ruleName==='Import Changes'&&
+      x.obj1Type==='Schematic Netlist'&&x.obj2Type==='PCB Netlist'))throw Error('Expected a bound native import finding');
 }

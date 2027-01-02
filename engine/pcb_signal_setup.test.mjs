@@ -53,3 +53,13 @@ test('stack confirmation requires an explicitly configured helper outside the pl
  const helper=resolve('private window helper.py');
  assert.equal(stackWindowHelper({EASYEDA_STACK_WINDOW_HELPER:helper}),helper);
 });
+
+import {verifyPhysicalSetup as verifySelectedStack} from './pcb_signal_setup.mjs';
+test('custom stack transition binds both the previous null selection and the new name',()=>{
+ const plan={stackName:'custom',previousStack:null};
+ const src=v=>JSON.stringify({type:'PREFERENCE',id:'p'})+'||'+JSON.stringify({preferenceConfig:v})+'|';
+ const run=(a,b)=>verifySelectedStack(src(a),src(b),plan,x=>x);
+ assert.equal(run(null,'custom'),src('custom'));
+ assert.throws(()=>run(null,'other'),/stack name/);
+ assert.throws(()=>run('other','custom'),/stack name/);
+});

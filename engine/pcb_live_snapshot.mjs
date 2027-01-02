@@ -1,11 +1,15 @@
+import {legendGeometry} from "./pcb_pad_legend.mjs";
 import {trackDocument,timed,trackCapture} from './efficiency.mjs';
 import {detailedPcbFindings} from './editor_checks.mjs';
 import {routeLines} from './pcb_route_limits.mjs';
+import {solidLayer} from './pcb_solid.mjs';
 import { writeFileSync } from 'node:fs';
 import { executeCode } from './bridge_client.mjs';
 import { viaDrills, boardFromOutlineSource, flattenPcbDrc } from './pcb_placement_qc.mjs';
 import {readRecords} from './source_transaction.mjs';
 import {canonicalPcbSource} from './pcb_layout_compile.mjs';
+import {captureRatlines} from './pcb_ratline_readback.mjs';
+import {provePlaneTree} from './pcb_plane_tree.mjs';
 
 // Copies may retain the original PCB UUID. A window hint alone is insufficient.
 export function pcbCandidateWindows(windows, windowId, projectUuid) {
@@ -82,7 +86,14 @@ await Promise.all(selected.map(async c=>{
  const id=c.getState_PrimitiveId(),ref=c.getState_Designator();
  const bbox=rb(await eda.pcb_Primitive.getPrimitivesBBox([id]));
  const pads=[];
- for(const p of await c.getAllPins()){const pid=p.getState_PrimitiveId();pads.push({id:pid,number:p.getState_PadNumber(),net:p.getState_Net(),x:p.getState_X(),y:p.getState_Y(),layer:p.getState_Layer(),type:p.getState_PadType(),hole:p.getState_Hole(),bbox:rb(await eda.pcb_Primitive.getPrimitivesBBox([pid]))});}
+ for(const p of await c.getAllPins()){
+  const pid=p.getState_PrimitiveId();
+  const geometry=typeof p.getState_Pad==='function'&&typeof p.getState_SpecialPad==='function'
+   ?{shape:p.getState_Pad(),specialPad:p.getState_SpecialPad()??[]}: {};
+  pads.push({id:pid,number:p.getState_PadNumber(),net:p.getState_Net(),x:p.getState_X(),y:p.getState_Y(),
+   layer:p.getState_Layer(),type:p.getState_PadType(),hole:p.getState_Hole(),...geometry,
+   bbox:rb(await eda.pcb_Primitive.getPrimitivesBBox([pid]))});
+ }
  components.push({id,ref,name:c.getState_Name?.(),x:c.getState_X(),y:c.getState_Y(),rotation:c.getState_Rotation(),layer:c.getState_Layer(),bbox,footprint:c.getState_Footprint?.(),model:c.getState_Model3D?.(),modelTransform:c.getState_OtherProperty?.()?.['3D Model Transform'],pads});
  for(const a of await eda.pcb_PrimitiveAttribute.getAll(id)) if(a.getState_Key?.()==='Designator'){
   const aid=a.getState_PrimitiveId(),ab=rb(await eda.pcb_Primitive.getPrimitivesBBox([aid]));
@@ -115,6 +126,10 @@ export async function readPcbBatches(document,read,batchSize=10){
    throw Error('Incomplete PCB batch at '+i+': '+batch.join(','));
   components.push(...data.components);designators.push(...data.designators);
  }
+ const reference=rows.find(r=>r.head.type==='POUR')?.atom.netName;
+ const shared=reference&&rows.some(r=>r.head.type==='POURED')&&
+  ['VIA','FILL'].every(t=>rows.some(r=>r.head.type===t&&r.atom.netName===reference));
+ const ratlines=shared?await captureRatlines(document,(code,stage)=>read(guard+code,stage)):null;
  const after=await read(guard+`
 const drc=await eda.pcb_Drc.checkDetailed({includeGroups:false});
 const finalDocument=await eda.dmt_SelectControl.getCurrentDocumentInfo();
@@ -140,7 +155,7 @@ return {source:await eda.sys_FileManager.getDocumentSource(),drcText:JSON.string
   throw Error('PCB source changed during geometry/DRC capture: '+JSON.stringify(keys));
  }
  trackCapture('pcb',beforeRows,()=>JSON.stringify({components,designators,markingBoxes}));
- return {document,components,designators,source,drc:after.drc,...(textIds.length?{markingBoxes}:{})};
+ return {document,components,designators,source,drc:after.drc,...(ratlines?{ratlines}:{}),...(textIds.length?{markingBoxes}:{})};
 }
 
 export function buildPcbSnapshot(result,{allowUnoutlined=false,now=new Date().toISOString()}={}){
@@ -157,12 +172,19 @@ export function buildPcbSnapshot(result,{allowUnoutlined=false,now=new Date().to
 	if(JSON.stringify(sourceIds)!==JSON.stringify(liveIds))throw Error('Incomplete PCB source/component coverage');
 	const outlineSources=extractBoardOutlineSources(result.source),boards=outlineSources.map(boardFromOutlineSource).filter(board=>board&&!board.unsupported);
 	if(boards.length!==1&&!allowUnoutlined)throw Error(`Expected exactly one supported PCB outline, found ${boards.length}`);
-	return {capturedAt:now,document:result.document,board:boards.length===1?boards[0]:null,
+	const snapshot={capturedAt:now,document:result.document,board:boards.length===1?boards[0]:null,
 		outlineCoverage:{sourceCount:outlineSources.length,supportedCount:boards.length,complete:outlineSources.length===1&&boards.length===1},
-		fills:records.filter(r=>r.head.type==='FILL'&&[1,2].includes(r.atom.layerId)).map(r=>({id:r.head.id,...r.atom})),
+		fills:records.filter(r=>r.head.type==='FILL'&&solidLayer(r.atom.layerId)).map(r=>({id:r.head.id,...r.atom})),
 		regions:records.filter(r=>r.head.type==='REGION').map(r=>({id:r.head.id,...r.atom})),
+        silkPaths:legendGeometry(records),
 		markingBoxes:result.markingBoxes||[],freePads:records.filter(r=>r.head.type==='PAD').map(r=>({id:r.head.id,...r.atom})),
 		routeLines:routeLines(records),viaDrills:viaDrills(records),components:result.components,designators:result.designators,drc:{findings:flattenPcbDrc(result.drc),verified:true,mode:'strict-detailed',raw:result.drc}};
+	if(result.ratlines){
+	 snapshot.ratlines=result.ratlines;
+	 try{snapshot.drc.planeTree=provePlaneTree(snapshot,result.source,result.ratlines);}
+	 catch(error){snapshot.drc.planeError=error.message;}
+	}
+	return snapshot;
 }
 
 export async function capturePcbSnapshot({ windowId = '', pcbUuid = '', timeoutMs = 120000, outFile = '',allowUnoutlined=false,projectUuid,active } = {}) {

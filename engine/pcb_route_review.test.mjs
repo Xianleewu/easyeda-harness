@@ -2,6 +2,38 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {findBuriedTracks,reviewPcbCopper,inspectViaPadRisk,inspectRetracedCopper,inspectPairContinuity} from './pcb_route_review.mjs';
 
+test('reject a short segment covered by the next round cap in either order',()=>{
+ const line=(id,startX,endX,width,layerId=1)=>JSON.stringify({id,type:'LINE'})+'||'+
+  JSON.stringify({netName:'sample',startX,startY:0,endX,endY:0,width,layerId});
+ const wide=line('w',0,50,24),narrow=line('n',-8,0,6);
+ for(const pair of [[wide,narrow],[narrow,wide]]){
+  const [hit]=inspectRetracedCopper(pair.join('|\n'));
+  assert.equal(hit.kind,'track-inside-endcap');
+  assert.deepEqual(hit.ids,['n','w']);
+  assert.equal(hit.endpoints[0].x,-8);
+ }
+ for(const other of [line('long',-10,0,6),line('back',-8,0,6,2)])
+  assert.deepEqual(inspectRetracedCopper(wide+'|\n'+other),[]);
+});
+
+test('native per-pad opens block pair length even when other diagnostics share the object',()=>{
+ const metrics=[{name:'pair',p:'plus',n:'minus',deltaMil:0}];
+ const components=['a','b'].map(ref=>({ref,pads:['plus','minus'].map((net,x)=>({id:ref+x,number:x,net,x,y:3}))}));
+ const inspect=findings=>inspectPairContinuity(metrics,{components,drc:{verified:true,findings}})[0];
+ const f={errorType:'No Connection',ruleName:'Common',obj1:'a1',obj1Type:'SMD Pad'};
+ const other={...f,errorType:'Safe Spacing'};
+ assert.equal(inspect([other]).connectedDeltaMil,0);
+ for(const obj1Type of ['SMD Pad','TH Pad']){
+  const hit=inspect([other,{...f,obj1Type,objs:[]}]);
+  assert.equal(hit.status,'open');
+  assert.equal(hit.connectedDeltaMil,null);
+  assert.deepEqual(hit.legs[1].opens[0].ids,['a1']);
+  assert.equal(hit.legs[1].opens[0].terminals[0].ref,'a');
+ }
+ assert.equal(inspect([{...f,obj1:'unknown'}]).status,'unverified');
+ assert.deepEqual(inspect([{...f,objs:['a1'],obj2:'b1'}]).legs[1].opens[0].ids,['a1','b1']);
+});
+
 test('equal stubs never count as connected, even if native evidence lacks a net label',()=>{
  const metrics=[{name:'sample',p:'plus',n:'minus',deltaMil:0}];
  const components=['a','b'].map(ref=>({ref,pads:['plus','minus'].map((net,x)=>({id:ref+x,number:x,net,x,y:3}))}));

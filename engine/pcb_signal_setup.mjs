@@ -162,7 +162,10 @@ export function verifyPhysicalSetup(source,actual,plan,canonical,diagnose=()=>{}
   }
   if(head.type==='LAYER')for(const k of ['activateTransparency','inactiveTransparency'])atom[k]=Math.round(255*atom[k]);
   if(head.type==='LAYER'&&atom.layerType==='SUBSTRATE'&&!atom.use&&!atom.show)delete atom.activateTransparency;
-  if(head.type==='PREFERENCE'&&(atom.preferenceConfig===plan.stackName||plan.removeUnusedInner&&atom.preferenceConfig===plan.previousStack))delete atom.preferenceConfig;
+  if(head.type==='PREFERENCE'&&Object.hasOwn(plan,'previousStack')&&Object.hasOwn(plan,'stackName')){
+   if(atom.preferenceConfig!==(s===source?plan.previousStack:plan.stackName))throw Error('Unexpected stack name');
+   delete atom.preferenceConfig;
+  }else if(head.type==='PREFERENCE'&&atom.preferenceConfig===plan.stackName)delete atom.preferenceConfig;
   return JSON.stringify(head)+'||'+JSON.stringify(atom);
  }).join('|\n'));
  if(other(source)!==other(actual)||stackDifferences(actual,plan).length){diagnose(actual);throw Error('Unexpected stack readback');}

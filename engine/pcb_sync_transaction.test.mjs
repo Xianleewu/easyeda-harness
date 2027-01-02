@@ -108,3 +108,15 @@ test('each catalog operation checks the project, document, tab and editor type b
  for(const field of Object.keys(doc))await assert.rejects(run({...doc,[field]:'other'}),/identity changed/);
  assert.throws(()=>pcbWriteGuard({...doc,tabId:null}),/identity/);
 });
+
+import {requireNetlistMismatch} from './pcb_sync_transaction.mjs';
+test('metadata-only import requires an explicit matching native PCB finding and exact source',()=>{
+ const document={uuid:'board',parentProjectUuid:'project',documentType:3};
+ const source='{"type":"CANVAS","id":"a"}||{"x":1}|';
+ const evidence={document,drc:{findings:[{errorType:'Netlist Error',ruleName:'Import Changes',obj1Type:'Schematic Netlist',obj2Type:'PCB Netlist'}]}};
+ const run=(e,s=source)=>requireNetlistMismatch({document,source},e,s);
+ run(evidence);
+ assert.throws(()=>run({...evidence,drc:{findings:[]}}),/bound native/);
+ assert.throws(()=>run({...evidence,document:{...document,parentProjectUuid:'other'}}),/bound native/);
+ assert.throws(()=>run(evidence,source.replace('1','2')),/bound native/);
+});

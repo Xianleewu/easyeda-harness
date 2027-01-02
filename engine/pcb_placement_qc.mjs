@@ -1,4 +1,5 @@
-import {checkWidthClasses,checkReferenceCrossings,checkLengthGroups,checkRouteLimits,checkSignalKeepouts} from './pcb_route_limits.mjs';
+import {checkPadLegends} from "./pcb_pad_legend.mjs";
+import {checkSensePairs,checkWidthClasses,checkReferenceCrossings,checkLengthGroups,checkRouteLimits,checkSignalKeepouts,outerTrackClearance,measureLocalRoutes} from './pcb_route_limits.mjs';
 const MIL_PER_MM = 1 / 0.0254;
 
 export const PCB_DEFAULTS = Object.freeze({
@@ -135,6 +136,15 @@ function checkBoard(snapshot, policy, results) {
 		const { minX, minY, maxX, maxY } = board.bbox;
 		const width = (maxX - minX) / MIL_PER_MM, height = (maxY - minY) / MIL_PER_MM;
 		const { maxAreaMm2, minAspect, maxSideMm } = policy.boardLimits ?? {};
+		// A fixed enclosure constrains each axis independently. Allow only
+		// rounding at the editor's 0.0001 mil source precision on both edges.
+		for (const [axis, actualMm] of [['width', width], ['height', height]]) {
+			const key = axis + 'Mm';
+			if (!Object.hasOwn(policy.boardLimits ?? {}, key)) continue;
+			const expectedMm = policy.boardLimits[key];
+			if (!finite(expectedMm) || expectedMm <= 0 || Math.abs(actualMm - expectedMm) > 0.0001 / MIL_PER_MM + 1e-9)
+				deviations.push({kind: 'board-dimension', axis, expectedMm, actualMm, bbox: board.bbox});
+		}
 		const area = width * height, aspect = Math.max(width, height) / Math.min(width, height);
 		if(maxSideMm!==undefined&&(!finite(maxSideMm)||maxSideMm<=0||Math.max(width,height)>maxSideMm+1e-6))
 			deviations.push({kind:'board-size',width,height,maxSideMm});
@@ -230,7 +240,19 @@ function checkPlacement(snapshot, policy, index, results) {
 	}
 	for (let i = 0; i < components.length; i++) for (let j = i + 1; j < components.length; j++) {
 		const a = components[i], b = components[j];
-		if (a.layer !== b.layer) continue;
+		if (a.layer !== b.layer) {
+			// Only multilayer pads pierce the opposite face. The editor also
+			// supplies inactive drill defaults on some single-layer lands.
+			for (const [owner, other] of [[a,b],[b,a]]) for (const pad of owner.pads || []) {
+				if (pad.layer !== 12 || !boxValid(pad.bbox) || !boxValid(other.bbox)) continue;
+				const minimum = policy.generalClearanceMil ?? PCB_DEFAULTS.generalClearanceMil;
+				const gap = boxGap(pad.bbox, other.bbox);
+				if (gap + 1e-6 < minimum) deviations.push({ kind:'opposite-pad-clearance',
+					ref:owner.ref || owner.designator, pad:pad.number, bbox:pad.bbox,
+					other:other.ref || other.designator, gap:+gap.toFixed(3), minimum });
+			}
+			continue;
+		}
 		const aRef = a.ref || a.designator, bRef = b.ref || b.designator;
 		const passive = index.passivePairs.has(pairKey(aRef, bRef));
 		const minimum = passive ? (policy.passiveArrayClearanceMil ?? PCB_DEFAULTS.passiveArrayClearanceMil)
@@ -288,6 +310,9 @@ function checkRegions(snapshot, policy, index, results) {
 	}
 	for (let i = 0; i < index.modules.length; i++) for (let j = i + 1; j < index.modules.length; j++) {
 		const a = index.modules[i], b = index.modules[j];
+		const faces=m=>new Set(index.cells.filter(c=>c.module===m.id).flatMap(c=>c.members.map(r=>byRef.get(r)?.layer)));
+		const al=faces(a),bl=faces(b);
+		if(al.size===1&&bl.size===1&&((al.has(1)&&bl.has(2))||(al.has(2)&&bl.has(1))))continue;
 		if (boxValid(a.box) && boxValid(b.box) && overlap(a.box, b.box, 0)) deviations.push({ kind: 'module-box-overlap', a: a.id, b: b.id });
 	}
 	add(results, 'PCB-REGIONS', deviations, { modules: index.modules.length, cells: index.cells.length });
@@ -392,31 +417,90 @@ function checkConnectors(snapshot, policy, results) {
 	add(results, 'PCB-CONNECTORS', deviations, { connectors: (policy.connectors || []).length });
 }
 
+// Screen for solder wicking from nearby SMT lands on either face.
+// Explicit heat-spreader holes must stay completely inside the declared pad.
+export function viaLandGaps(snapshot,{minimumMil,thermal=[],mask}) {
+ if(!Number.isFinite(minimumMil)||minimumMil<=0||!Array.isArray(snapshot.viaDrills))
+  throw Error('Invalid drill-to-land review');
+ if(mask!==undefined){
+  if(!Number.isFinite(mask?.minimumMil)||mask.minimumMil<=0||!mask.expansionByPadMil)
+   throw Error('Invalid drill-to-mask review');
+  for(const c of snapshot.components)for(const p of c.pads){
+   if(![1,2].includes(p.layer))continue;
+   if(!p.id||!Object.hasOwn(mask.expansionByPadMil,p.id)||!Number.isFinite(mask.expansionByPadMil[p.id]))
+    throw Error('Missing solder mask expansion for '+c.ref+'.'+p.number+' ('+p.id+')');
+  }
+ }
+ const issues=[],approved=new Set(thermal);
+ for(const v of snapshot.viaDrills){
+  if(!v.id||![v.x,v.y,v.diameter].every(Number.isFinite)||v.diameter<=0)throw Error('Unmeasured drill '+v.id);
+  for(const c of snapshot.components)for(const p of c.pads){
+   if(![1,2].includes(p.layer))continue;
+   const b=p.bbox,r=v.diameter/2,key=c.ref+'.'+p.number;
+   if(!boxValid(b))throw Error('Unmeasured pad '+key);
+   if(approved.has(key)&&v.x-r>=b.minX&&v.x+r<=b.maxX&&v.y-r>=b.minY&&v.y+r<=b.maxY)continue;
+   const gapMil=Math.hypot(Math.max(0,b.minX-v.x,v.x-b.maxX),Math.max(0,b.minY-v.y,v.y-b.maxY))-r;
+   // Use a conservative envelope for round or irregular openings. A negative
+   // expansion cannot relax the independent drill-to-copper limit.
+   const expansion=mask?Math.max(0,mask.expansionByPadMil[p.id]):0;
+   const maskGapMil=Math.hypot(
+    Math.max(0,b.minX-expansion-v.x,v.x-b.maxX-expansion),
+    Math.max(0,b.minY-expansion-v.y,v.y-b.maxY-expansion))-r;
+   const copperFail=gapMil+1e-6<minimumMil;
+   if(copperFail||(mask&&maskGapMil+1e-6<mask.minimumMil))
+    issues.push({kind:copperFail?'via-drill-near-smd':'via-drill-near-mask',id:v.id,at:[v.x,v.y],diameter:v.diameter,
+     ref:c.ref,pad:p.number,layer:p.layer,bbox:b,gapMil,minimumMil,
+     ...(mask?{padId:p.id,expansionMil:expansion,maskGapMil,minimumMaskGapMil:mask.minimumMil}:{})});
+  }
+ }
+ return issues;
+}
+
 export function viaDrills(records) {
  return records.filter(r=>r.head.type==='VIA').map(({head,atom})=>{
   const {centerX:x,centerY:y,holeDiameter:diameter}=atom;
   if(!head.id||![x,y,diameter].every(Number.isFinite)||diameter<=0)throw Error('Incomplete drill geometry '+head.id);
-  return {id:head.id,x,y,diameter,...(atom.viaDiameter!=null?{outer:atom.viaDiameter}:{})};
+  return {id:head.id,x,y,diameter,...(atom.netName!=null?{net:atom.netName}:{}),...(atom.viaDiameter!=null?{outer:atom.viaDiameter}:{})};
  });
 }
 
-function checkDesignators(snapshot, results) {
+function checkDesignators(snapshot, results, policy) {
 	const components = snapshot.components || [];
 	const byParent = new Map(components.map(component => [component.id, component]));
 	const designators = (snapshot.designators || []).filter(item => item.visible !== false);
+	const silkFace = label => label.layer === 3 ? 1 : label.layer === 4 ? 2 : 0;
 	const board = snapshot.board?.bbox;
 	const deviations = [];
-	if (designators.length !== components.length) deviations.push({ kind: 'designator-coverage', expected: components.length, actual: designators.length });
+	const omitted = new Set(policy.assemblyOnly || []);
+	if(omitted.size !== (policy.assemblyOnly || []).length)
+		deviations.push({kind:'duplicate-assembly-reference'});
+	for(const ref of omitted){
+		const parents=components.filter(c=>c.ref===ref);
+		const labels=(snapshot.designators||[]).filter(a=>a.ref===ref);
+		if(parents.length!==1||labels.length!==1||labels[0].parent!==parents[0].id||labels[0].visible!==false||
+			labels[0].value!==ref||labels[0].layer!==parents[0].layer+2)
+			deviations.push({kind:'assembly-label-mismatch',ref});
+	}
+	if (designators.length + omitted.size !== components.length) deviations.push({ kind: 'designator-coverage', expected: components.length-omitted.size, actual: designators.length });
 	for (let i = 0; i < designators.length; i++) {
 		const a = designators[i];
 		if (!boxValid(a.bbox)) { deviations.push({ kind: 'designator-bbox-missing', ref: a.ref }); continue; }
 		if (boxValid(board) && !contains(board, a.bbox)) deviations.push({ kind: 'designator-outside-board', ref: a.ref });
 		const rotation = ((Number(a.rotation || 0) % 360) + 360) % 360;
 		if (rotation !== 0 && rotation !== 180) deviations.push({ kind: 'designator-not-horizontal', ref: a.ref, rotation });
-		for (let j = i + 1; j < designators.length; j++) if (boxValid(designators[j].bbox) && overlap(a.bbox, designators[j].bbox))
+		for (let j = i + 1; j < designators.length; j++) if (
+			(!silkFace(a) || !silkFace(designators[j]) || silkFace(a) === silkFace(designators[j])) &&
+			boxValid(designators[j].bbox) && overlap(a.bbox, designators[j].bbox))
 			deviations.push({ kind: 'designator-overlap', a: a.ref, b: designators[j].ref });
-		for (const component of components) if (boxValid(component.bbox) && overlap(a.bbox, component.bbox))
-			deviations.push({ kind: 'designator-on-component', ref: a.ref, component: component.ref || component.designator });
+		for (const component of components) {
+			if (silkFace(a) && [1,2].includes(component.layer) && component.layer !== silkFace(a)) {
+				for (const pad of component.pads || []) if (pad.layer === 12 && boxValid(pad.bbox) && overlap(a.bbox, pad.bbox))
+					deviations.push({kind:'designator-on-opposite-pad',ref:a.ref,component:component.ref,pad:pad.number,bbox:pad.bbox});
+				continue;
+			}
+			if (boxValid(component.bbox) && overlap(a.bbox, component.bbox))
+				deviations.push({ kind: 'designator-on-component', ref: a.ref, component: component.ref || component.designator });
+		}
 		for(const hole of snapshot.viaDrills||[]){
 			const b=a.bbox;
 			const gapMil=Math.hypot(Math.max(0,b.minX-hole.x,hole.x-b.maxX),Math.max(0,b.minY-hole.y,hole.y-b.maxY))-hole.diameter/2;
@@ -427,16 +511,64 @@ function checkDesignators(snapshot, results) {
 	add(results, 'PCB-DESIGNATORS', deviations, { components: components.length, designators: designators.length });
 }
 
+export function openPadIndex(snapshot) {
+	// Some releases emit one unrouted finding per pad instead of a pair.
+	// Keep floating copper, free pads and unknown objects blocking in placement.
+	const pads=new Map(),nets=new Map();
+	for(const c of snapshot.components||[])for(const p of c.pads||[]){
+		if(!p.id)continue;
+		pads.set(p.id,pads.has(p.id)?null:p.net);
+	}
+	for(const [id,net] of pads){
+		if(typeof net!=='string'||!net.trim())continue;
+		if(!nets.has(net))nets.set(net,new Set());
+		nets.get(net).add(id);
+	}
+	function openNet(f){
+		const net=pads.get(f.obj1);
+		if(f.errorType==='No Connection'&&f.ruleName==='Common'&&!f.obj2&&
+			['TH Pad','SMD Pad'].includes(f.obj1Type)&&nets.get(net)?.size>1&&
+			(!f.net||f.net===net))return net;
+	}
+	return {nets,openNet};
+}
+
 function checkDrc(snapshot, policy, results) {
 	const findings = Array.isArray(snapshot.drc?.findings) ? snapshot.drc.findings : null;
-	const deviations = [];
+	const deviations = [],unrouted=[];
+	const {nets,openNet}=openPadIndex(snapshot);
+	const tree=snapshot.drc?.planeTree,assigned=policy.planeTerminals;
+	const certified=policy.stage==='placement'&&assigned?.net&&tree?.net===assigned.net&&
+	 JSON.stringify(tree.planePadIds)===JSON.stringify(assigned.ids)&&policy.solidCopper?.length&&
+	 checkSolidCopper(snapshot,policy.solidCopper).length===0;
+	if(assigned&&policy.stage==='placement'&&(!snapshot.ratlines?.length||!certified))
+	 deviations.push({kind:'unverified-plane-tree',net:assigned.net,reason:snapshot.drc.planeError});
 	if(snapshot.drc?.verified!==true)deviations.push({kind:'unverified-native-drc'});
 	if (!findings) deviations.push({ kind: 'missing-native-drc' });
 	else for (const finding of findings) {
+		if(certified&&finding.errorType==='No Connection'&&finding.ruleName==='Common'&&!finding.obj2&&
+		   tree.copperEnds.includes(finding.obj1)&&['Via','Fill Region'].includes(finding.obj1Type)){
+			unrouted.push({planeEndpoint:finding.obj1,net:tree.net});
+			continue;
+		}
 		if (policy.stage === 'placement' && finding.errorType === 'Connection Error') continue;
+		if(policy.stage==='placement'&&openNet(finding)){
+			unrouted.push({pad:finding.obj1,net:openNet(finding)});
+			continue;
+		}
+		if(policy.stage==='placement'&&finding.errorType==='No Connection'&&finding.ruleName==='Common'&&
+			!finding.obj2&&finding.obj1Type==='Fill Region'&&policy.pendingFillIds?.includes(finding.obj1)){
+			const region=snapshot.fills?.find(f=>f.id===finding.obj1);
+			if(region&&nets.get(region.netName)?.size>1&&policy.solidCopper?.some(r=>r.net===region.netName&&
+				r.layer===region.layerId&&JSON.stringify(region.path)===JSON.stringify([['R',r.x,r.y,r.width,r.height,0,r.radius]]))){
+				unrouted.push({fill:finding.obj1,net:region.netName});
+				continue;
+			}
+		}
 		deviations.push({ kind: 'native-drc', errorType: finding.errorType, errorObjType: finding.errorObjType, obj1: finding.obj1, obj2: finding.obj2 });
 	}
-	add(results, 'PCB-NATIVE-DRC', deviations, { stage: policy.stage || 'routed', findings: findings?.length ?? null });
+	add(results, 'PCB-NATIVE-DRC', deviations, { stage: policy.stage || 'routed', findings: findings?.length ?? null,
+		...(unrouted.length?{unrouted}: {}) });
 }
 
 // Named positions from the original assembly. These checks are additive and
@@ -468,6 +600,29 @@ function checkPreservedPlacement(snapshot, expected, results) {
 	add(results, 'PCB-PRESERVED-PLACEMENT', deviations, { checked: poses.length });
 }
 
+// Assembly access is independent of the electrical spacing between pads.
+// Check projected component envelopes on both faces when a keepout spans the PCB.
+export function assemblyAccess(components,rules){
+ if(!Array.isArray(rules)||!rules.length)throw Error('Missing assembly access constraints');
+ const issues=[];
+ for(const {ref,clearanceMil,oppositeMil} of rules){
+  const owners=components.filter(c=>c.ref===ref),a=owners[0];
+  if(owners.length!==1||!a.bbox||!Number.isFinite(clearanceMil)||clearanceMil<=0||
+    (oppositeMil!=null&&(!Number.isFinite(oppositeMil)||oppositeMil<=0))){
+   issues.push({kind:'invalid-assembly-access',ref});continue;
+  }
+  for(const b of components){
+   if(a===b)continue;
+   const minimum=a.layer===b.layer?clearanceMil:oppositeMil;
+   if(minimum==null)continue;
+   const x=a.bbox,y=b.bbox;
+   const gap=y?Math.hypot(Math.max(0,x.minX-y.maxX,y.minX-x.maxX),Math.max(0,x.minY-y.maxY,y.minY-x.maxY)):NaN;
+   if(!Number.isFinite(gap)||gap<minimum)issues.push({kind:'assembly-access',ref,other:b.ref,layer:b.layer,
+    minimum,gap,boxes:[x,y]});
+  }
+ }
+ return issues;
+}
 export function judgePcbPlacement(snapshot, policy = {}) {
 	const results = [];
 	let index;
@@ -479,6 +634,11 @@ export function judgePcbPlacement(snapshot, policy = {}) {
 	checkCoverage(snapshot, policy, index, results);
 	if ('preservedPositions' in policy) checkPreservedPlacement(snapshot, policy.preservedPositions, results);
 	checkBoard(snapshot, policy, results);
+	if(policy.assemblyAccess)add(results,'PCB-ASSEMBLY-ACCESS',assemblyAccess(snapshot.components,policy.assemblyAccess));
+	if(policy.completedNets){
+	 const missing=policy.completedNets.filter(net=>!snapshot.routeLines?.some(t=>t.net===net));
+	 add(results,'PCB-NET-TRACES',missing.map(net=>({kind:'missing-net-traces',net})),{nets:policy.completedNets.length});
+	}
 	if(policy.solidCopper){
 	 const issues=checkSolidCopper(snapshot,policy.solidCopper);
 	 add(results,'PCB-SOLID-COPPER',issues,{regions:policy.solidCopper.length});
@@ -492,6 +652,16 @@ export function judgePcbPlacement(snapshot, policy = {}) {
 	checkRegions(snapshot, policy, index, results);
 	checkAlignment(snapshot, policy, results);
 	checkConnectors(snapshot, policy, results);
+	if (policy.noModels !== undefined) {
+		const issues=[];
+		if (!Array.isArray(policy.noModels) || !policy.noModels.length || new Set(policy.noModels).size !== policy.noModels.length)
+			issues.push({kind:'invalid-model-exclusions'});
+		else for (const ref of policy.noModels) {
+			const c=snapshot.components.find(o=>o.ref===ref);
+			if (!c || c.model?.uuid) issues.push({kind:'unexpected-model',ref,actual:c?.model?.uuid,bbox:c?.bbox});
+		}
+		add(results,'PCB-NO-MODELS',issues);
+	}
 	if(policy.models){
 		const missing=[];
 		for(const [ref,uuid] of Object.entries(policy.models)){
@@ -501,14 +671,22 @@ export function judgePcbPlacement(snapshot, policy = {}) {
 		}
 		add(results,'PCB-MODELS',missing,{required:Object.keys(policy.models).length});
 	}
-	checkDesignators(snapshot, results);
+	checkDesignators(snapshot, results, policy);
  if(policy.roundedRoutes?.length)add(results,'PCB-ROUNDED-ROUTES',checkRoundedRoutes(snapshot.routeLines||[],policy.roundedRoutes),{groups:policy.roundedRoutes.length});
  if(policy.pairClearances!==undefined){
   const {issues,measurements}=measurePairClearances(snapshot.routeLines||[],policy.pairClearances);
   add(results,'PCB-PAIR-CLEARANCE',issues,{measurements});
  }
 	if(policy.lengthGroups?.length)add(results,'PCB-LENGTH-GROUPS',checkLengthGroups(snapshot.routeLines||[],policy.lengthGroups),{groups:policy.lengthGroups.length});
+	if(policy.sensePairs!==undefined)add(results,'PCB-SENSE-PAIRS',checkSensePairs(snapshot,policy.sensePairs),{pairs:policy.sensePairs.length});
 	if(policy.routeLimits?.length)add(results,'PCB-ROUTE-LIMITS',checkRouteLimits(snapshot.routeLines||[],policy.routeLimits),{routes:policy.routeLimits.length});
+ if(policy.padLegends!==undefined)add(results,"PCB-PAD-LEGENDS",checkPadLegends(snapshot,policy.padLegends,policy.viaLandGap?.mask?.expansionByPadMil,policy.bareTerminals).issues,{markings:policy.padLegends.length});
+ if(policy.localRoutes!==undefined){
+  const {issues,measurements}=measureLocalRoutes(snapshot,policy.localRoutes);
+  add(results,'PCB-LOCAL-ROUTES',issues,{measurements});
+ }
+ if(policy.outerTrackGapMil!==undefined)add(results,'PCB-OUTER-GAP',outerTrackClearance(snapshot.routeLines,policy.outerTrackGapMil));
+ if(policy.viaLandGap!==undefined)add(results,'PCB-VIA-LAND',viaLandGaps(snapshot,policy.viaLandGap));
 	if(policy.signalKeepouts?.length)add(results,'PCB-SIGNAL-KEEPOUT',checkSignalKeepouts(snapshot,policy.signalKeepouts),{bodies:policy.signalKeepouts.length});
 	if(policy.referenceCrossings!==undefined)add(results,"PCB-REFERENCE-CROSSINGS",checkReferenceCrossings(snapshot.routeLines||[],policy.referenceCrossings),{});
 	if(policy.widthClasses!==undefined)add(results,"PCB-WIDTH-CLASSES",checkWidthClasses(snapshot.routeLines||[],policy.widthClasses),{});

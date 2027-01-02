@@ -44,6 +44,24 @@ export function recoverConnectivity(snap, tol = 5) {
 			else nameOf.set(r, w.net);
 		}
 	}
+	// Native WIRE roots can leave a branch endpoint inside an unsplit
+	// segment. Only join exact T contacts within that same identified root.
+	const runs = new Map();
+	for (const w of wires) {
+		const m = /^(.+)#\d+$/.exec(w.id || '');
+		if (!m || w.line?.length !== 4) continue;
+		if (!runs.has(m[1])) runs.set(m[1], []);
+		runs.get(m[1]).push(w.line);
+	}
+	for (const run of runs.values()) for (const a of run) for (const b of run) {
+		if (a === b) continue;
+		for (const i of [0, 2]) if (seg(a[i], a[i+1], ...b) < 1e-7)
+			union(qkey(a[i], a[i+1]), qkey(b[0], b[1]));
+	}
+	for (const w of wires) if (w.net?.trim() && w.line?.length >= 2) {
+		const r = find(qkey(w.line[0], w.line[1]));
+		if (!nameOf.has(r)) nameOf.set(r, w.net);
+	}
 	// ② 电源/地标也并入(标坐标=连接点)
 	for (const f of flags) { if (!f.net) continue; const k = qkey(f.x, f.y); ensure(k); nameOf.set(find(k), f.net); }
 	// ③ 脚贴线(顶点或线段)→ 并入该分量

@@ -1,8 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {assertNativeReadback,assertNativePackages,folderCommand} from './folder_readback.mjs';
-import {routeJobEvidence,validateBoardNetlist} from './folder_readback.mjs';
+import {routeJobEvidence,validateBoardNetlist,pairEndpointEvidence} from './folder_readback.mjs';
 import {canTrialFrozenBoard,frozenRepourTrial} from './folder_readback.mjs';
+import {repourOpenKeys} from './folder_readback.mjs';
+test('scratch repour binds a reference via and patch and refuses unknown opens',()=>{
+ const plan={action:'rebuild-copper',deferPlacementForTrial:true,refillReference:'r',policy:{preservedPositions:{X:{}}}};
+ const open=(obj1Type,obj1)=>({errorType:'No Connection',ruleName:'Common',obj1Type,obj1});
+ const findings=[open('SMD Pad','a'),open('Fill Region','f'),open('Via','v')];
+ const snapshot={drc:{verified:true,findings},components:[{ref:'X',pads:['a','b'].map(id=>({id,net:'r'}))}],
+  viaDrills:[{id:'v',net:'r'}],fills:[{id:'f',netName:'r'}]};
+ const report={results:[{id:'PCB-PRESERVED-PLACEMENT',pass:true},{id:'PCB-NATIVE-DRC',pass:false,deviations:findings}]};
+ assert.equal(frozenRepourTrial(plan,report,snapshot),true);
+ assert.equal(frozenRepourTrial({...plan,options:{}},report,snapshot),false);
+ assert.equal(frozenRepourTrial({...plan,refillReference:'x'},report,snapshot),false);
+ assert.equal(repourOpenKeys(snapshot,'r').length,3);
+ for(const f of [open('Track','v'),open('Via','f'),{...open('Via','v'),net:'x'},open('SMD Pad','unknown')]){
+  assert.equal(repourOpenKeys({...snapshot,drc:{findings:[f]}},'r'),null);
+ }
+});
 test('repour trial requires explicit isolated scope and every placement lock',()=>{
  const p={action:'rebuild-copper',deferPlacementForTrial:true,policy:{preservedPositions:{X:{}}}};
  const r={results:[{id:'PCB-PRESERVED-PLACEMENT',pass:true},{id:'PCB-PLACEMENT',pass:false,deviations:[{kind:'component-clearance'}]}]};
@@ -58,6 +74,26 @@ test('completed worker retains unresolved pair endpoints outside the log tail',(
     missingRefs:[{side:'from',index:0,pin:'a'},{side:'from',index:1,pin:'b'},{side:'to',index:1,pin:'d'}]});
   assert.equal(report.pairFailures[1].kind,'native-same-component');
   assert.deepEqual(report.pairFailures[1].missingRefs,[]);
+});
+test('blank pair references are attributed only with unique polarized pads and unchanged source',()=>{
+  const source=['{"type":"DOCHEAD"}||{"uuid":"doc","client":"first"}|',...
+    ['plus','minus'].map((net,i)=>JSON.stringify({type:'NET',id:JSON.stringify(['NET',net])})+
+      '||'+JSON.stringify({differentialName:'pair',isPositiveNet:!i})+'|')].join('\n');
+  const part=(ref,a,b)=>({id:'part-'+ref,ref,pads:[a,b].map((number,i)=>
+    ({id:ref+i,number,net:i?'minus':'plus',x:i,y:3}))});
+  const components=[part('left','a','b'),part('right','c','d')];
+  const run=(list=components,from='.a/.b',to='.c/.d',before=source,freePads=[])=>
+    pairEndpointEvidence([{index:0,pair:'pair',from,to}],{components:list,freePads},source,before)[0];
+  const found=run(components,'.a/.b','.c/.d',source.replace('first','next'));
+  assert.equal(found.status,'distinct-components');
+  assert.deepEqual(found.to.map(p=>[p.ref,p.pad,p.x]),[['right','right0',0],['right','right1',1]]);
+  assert.equal(run(components,'.b/.a').status,'unresolved');
+  assert.equal(run([...components,part('extra','e','f')]).status,'unresolved');
+  const ambiguous=[components[0],part('other','a','b')];
+  assert.equal(run(ambiguous,'.a/.b','.a/.b').status,'unresolved');
+  assert.equal(run(ambiguous,'left.a/.b','.a/.b').to[0].ref,'other');
+  assert.equal(run(components,'.a/.b','.c/.d',source,[{net:'minus'}]).status,'unresolved');
+  assert.throws(()=>run(components,'.a/.b','.c/.d',source.replace('doc','other')),/Changed sandbox/);
 });
 test('interrupted polling checks native job identity and ignores stale log progress',()=>{
   const current={jobId:'job',state:'completed',progress:100};
@@ -148,4 +184,65 @@ test('detached footprint evidence requires the exact project library and all bou
  assert.throws(()=>boundFolderFootprints(value,['unbound']),/ambiguous/);
  value.netlist.projectId='another';
  assert.throws(()=>boundFolderFootprints(value,['a']),/project/);
+});
+
+test('single-pad openings require a unique endpoint on a known multi-pad net',()=>{
+ const options={existingPrimitiveMode:'keep',engineConfig:{keepExisting:true},RoutingNets:['a']};
+ const plan={action:'isolated-local-repair',deferPlacementForTrial:true,rebuildAfter:true,options,policy:{preservedPositions:{P1:{}}}};
+ const report={results:[{id:'PCB-PRESERVED-PLACEMENT',pass:true}]};
+ const pads=[{id:'e1',net:'a'},{id:'e2',net:'a'}];
+ const row={errorType:'No Connection',ruleName:'Common',obj1:'e1',obj1Type:'SMD Pad'};
+ const trial=(changes={},list=pads)=>canTrialFrozenBoard(plan,report,{
+   components:[{ref:'P1',pads:list}],drc:{verified:true,findings:[{...row,...changes}]}});
+ assert.equal(trial(),true);
+ assert.equal(trial({obj1Type:'TH Pad'}),true);
+ for(const changes of [{obj1:'missing'},{obj2:'e2'},{net:'b'},{obj1Type:'Fill Region'},{ruleName:'Other'},{errorType:'Netlist Error'}])
+   assert.equal(trial(changes),false);
+ for(const list of [[pads[0]],[...pads,pads[0]],[...pads,pads[1]],[pads[0],{id:'e2',net:''}]])
+   assert.equal(trial({},list),false);
+});
+
+import {importDiagnosticTarget} from './folder_readback.mjs';
+test('import diagnosis requires a native property mismatch within one board',()=>{
+ const profile={pcbs:{p:{uuid:'p',board:'b'}},schematics:{s:{uuid:'s',board:'b'}},sheets:{one:{schematic:'s'}}};
+ const page={doc:{parentProjectUuid:'x',uuid:'one'},netlist:{projectId:'x'},drc:[]};
+ const snapshot={document:{uuid:'p',parentProjectUuid:'x'},drc:{verified:true,findings:[
+   {errorType:'Netlist Error',ruleName:'Import Changes',obj1Type:'Schematic Netlist',obj2Type:'PCB Netlist'}]}};
+ const target=()=>importDiagnosticTarget(profile,snapshot,page);
+ assert.equal(target(),'s');
+ profile.schematics.s.board='c';assert.throws(target,/Unbound/);profile.schematics.s.board='b';
+ page.netlist.projectId='other';assert.throws(target,/Unbound/);page.netlist.projectId='x';
+ snapshot.drc.findings.push({errorType:'Clearance Error'});assert.throws(target,/Unbound/);
+ snapshot.drc.findings=[];assert.throws(target,/Unbound/);
+});
+
+import {validateRoutingScope} from './folder_readback.mjs';
+test('job configuration cannot silently ignore an engine override or widen the measured net set',()=>{
+ const s={components:[{ref:'X',pads:[{net:'a'},{net:'b',number:'2',x:3,y:7}]}]};
+ const options={optimization:2,RoutingNets:['a'],engineConfig:{skipNets:['b']}};
+ const run=(change={})=>validateRoutingScope({...options,...change},s);
+ run();
+ assert.throws(()=>run({optimization:undefined}),/ignores engineConfig/);
+ assert.throws(()=>run({optimization:1}),/ignores engineConfig/);
+ assert.throws(()=>run({layers:[1]}),/engineConfig.layers/);
+ assert.throws(()=>run({engineConfig:{skipNets:[]}}),/X.*2.*3.*7/);
+ assert.throws(()=>run({engineConfig:{skipNets:['a','b']}}),/scope mismatch/);
+ assert.throws(()=>run({engineConfig:{skipNets:['b'],extraPairs:[{name:'pair',p:'a',n:'b'}]}}),/outside/);
+ assert.throws(()=>run({RoutingNets:['a','lost']}),/lost/);
+ validateRoutingScope({optimization:1,RoutingNets:['a']},s);
+});
+
+import {nativeGridEvidence} from './folder_readback.mjs';
+test('native grid evidence reports coarsening and binds only unique sealed endpoints',()=>{
+ const logs=[{message:' 0.5 grid 60 x 50 pitch 2.5000 routing layers 1,2'},
+   {message:' sealed precheck: .A1(BUS) .B3(PWR) (15ms)'}];
+ const p={id:'p',number:'A1',net:'BUS',x:12,y:5,layer:1},q={...p,number:'B3',net:'PWR',id:'q'};
+ const s={components:[{ref:'X',pads:[p,q]},{ref:'Y',pads:[{...q,id:'r'}]}]};
+ const result=nativeGridEvidence({logs},{pitch:1.25},s);
+ assert.equal(result.mismatch,true);
+ assert.deepEqual(result.grids,[{cols:60,rows:50,pitchMil:2.5}]);
+ assert.deepEqual(result.sealed,[{number:'A1',net:'BUS',match:{ref:'X',id:'p',x:12,y:5,layer:1},candidates:1},
+   {number:'B3',net:'PWR',match:null,candidates:2}]);
+ assert.equal(nativeGridEvidence({logs},{pitch:2.5},s).mismatch,false);
+ assert.equal(nativeGridEvidence({}, {pitch:1},s).mismatch,null);
 });

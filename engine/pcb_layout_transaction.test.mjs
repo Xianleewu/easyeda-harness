@@ -141,3 +141,68 @@ test('new outline ID is editor assigned but layer, size and shape must match',()
  assert.ok(!checkGroupSource(before,target,live.replace('11','12')).pass);
  assert.ok(!checkGroupSource(target,target,live).pass);
 });
+test('grouped replacement rolls back if native copper deletion rejects a batch',async t=>{
+ const f=transactionFixture(t);
+ const source=f.source.trim().replace(/\|$/,'')+'|\n{"type":"LINE","id":"obsolete"}||{"layerId":1}';
+ const log=[];
+ const run=async code=>{
+  log.push(code);
+  if(code.includes('beginCommandGroup'))return {groupId:'g'};
+  if(code.includes('rollbackCommandGroup'))return true;
+  if(code.startsWith('return await eda.sys_FileManager'))return source;
+  return false;
+ };
+ await assert.rejects(()=>applyPcbGroup({source,target:f.compiled.source,run,diagnose:()=>{},retireRouting:{objects:[{id:'obsolete',type:'LINE'}]}}),/routing removal rejected/);
+ assert.ok(log.some(code=>code.includes('rollbackCommandGroup')));
+ assert.ok(!log.some(code=>code.includes('commitCommandGroup')));
+});
+
+test('fixed outline and stationary locked parts receive no placement writes',async()=>{
+ const row=(type,id,atom)=>JSON.stringify({type,id})+'||'+JSON.stringify(atom)+'|';
+ const source=[row('POLY','b',{layerId:11,path:['R',0,0,300,400]}),
+  row('COMPONENT','fixed',{x:1,y:1,angle:0,locked:true}),
+  row('COMPONENT','movable',{x:2,y:2,angle:0})].join('\n');
+ const target=source.replace('"x":2','"x":3');
+ const writes=[];
+ const run=async code=>{
+  if(code.includes('beginCommandGroup'))return {groupId:'g'};
+  if(code.startsWith('return await eda.sys_FileManager'))return target;
+  if(code.includes('Primitive'))writes.push(code);
+  return true;
+ };
+ assert.equal(await applyPcbGroup({source,target,run,diagnose:assert.fail}),target);
+ assert.equal(writes.length,1);
+ assert.match(writes[0],/movable/);assert.doesNotMatch(writes[0],/fixed|Polyline/);
+ await assert.rejects(()=>applyPcbGroup({source,target:target.replace('"x":1','"x":4'),run}),/Invalid placement/);
+});
+import {lockedResidue} from './pcb_layout_transaction.mjs';
+test('locked residue recovery requires the exact failed pose, prior identity and unchanged binding',()=>{
+ const make=(x,v=true,value='P1')=>source+'\n'+JSON.stringify({type:'COMPONENT',id:'c'})+'||'+JSON.stringify({locked:true,layerId:2,x,y:0})+'|\n'+JSON.stringify({type:'ATTR',id:'a'})+'||'+JSON.stringify({key:'Designator',parentId:'c',x,y:0,valueVisible:v,value});
+ const allowed=[{id:'c',layer:2,x:0,y:0,reason:'move'}],old=make(0),target=make(10,false);
+ assert.equal(lockedResidue(old,target,target,allowed)[0].x,10);
+ assert.throws(()=>lockedResidue(old,make(11,false),target,allowed));
+ assert.throws(()=>lockedResidue(old,target,target,[]));
+ assert.throws(()=>lockedResidue(old,make(10,false,'P2'),make(10,false,'P2'),allowed));
+});
+test('recovery accepts exact native track merges only, without hiding gaps or changed metadata',async()=>{
+ const {verifyStraightMerges}=await import('./pcb_layout_transaction.mjs');
+ const track=(id,x,X,n='a')=>JSON.stringify({type:'LINE',id})+'||'+JSON.stringify({startX:x,startY:1,endX:X,endY:1,netName:n,layerId:2,width:7,locked:false});
+ const before=track('a',1,8)+'|\n'+track('b',11,8),after=track('c',11,1);
+ assert.ok(verifyStraightMerges(before,after));
+ for(const bad of [track('c',1,10.9999),track('c',1,11,'b'),after+'|\n'+track('d',1,8),after.replace('"width":7','"width":8')])
+  assert.equal(verifyStraightMerges(before,bad),false);
+ assert.equal(verifyStraightMerges(before+'|\n'+track('dup',1,8),after),false);
+});
+
+test('a partial append can only restore missing new tracks with exact failed-source evidence',async()=>{
+ const {missingAppendOnly,verifyPcbReadback}=await import('./pcb_layout_transaction.mjs');
+ const line=(id,n)=>JSON.stringify({id,type:'LINE'})+'||'+JSON.stringify({netName:n,locked:false,width:8,layerId:1,startX:1,startY:1,endX:1,endY:4});
+ const before=line('a','one'),both=before+'|\n'+line('b','two'),attempt=both+'|\n'+line('c','three');
+ const diff=verifyPcbReadback(attempt,both);
+ assert.equal(missingAppendOnly(before,attempt,both,diff,both),true);
+ for(const v of [before,attempt,both.replace('one','other')])
+  assert.equal(missingAppendOnly(before,attempt,both,diff,v),false);
+ for(const v of [line('b','two'),both.replace('two','other'),attempt,before])
+  assert.equal(missingAppendOnly(before,attempt,v,verifyPcbReadback(attempt,v),v),false);
+ assert.equal(missingAppendOnly(before,attempt,both,{pass:false},both),false);
+});

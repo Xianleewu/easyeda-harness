@@ -80,3 +80,11 @@ test('stats:覆盖统计', () => {
 	assert.equal(r.stats.totalPins, 3);
 	assert.equal(r.stats.covered, 2, 'X1.2 无线→不覆盖');
 });
+
+test('a same-root T branch reaches the spine while an interior crossing and separate root stay isolated',()=>{
+ const pins=[[0,0],[40,0],[20,20],[10,20],[30,20]];
+ const lines=[[0,0,40,0],[20,20,20,0],[10,20,10,-20],[30,20,30,0]];
+ const result=recoverConnectivity({components:pins.map(([x,y],i)=>({designator:'P'+i,pins:[{num:1,x,y}]})),
+  wires:lines.map((line,i)=>({id:(i===3?'other':'root')+'#'+i,line}))},1);
+ assert.deepEqual(result.nets.map(n=>n.pins),[['P0.1','P1.1','P2.1']]);
+});

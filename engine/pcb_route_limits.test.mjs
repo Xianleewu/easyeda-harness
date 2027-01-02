@@ -1,6 +1,21 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {checkRouteLimits,checkSignalKeepouts} from './pcb_route_limits.mjs';
+import {checkRouteLimits,checkSignalKeepouts,reviewRouteReservations} from './pcb_route_limits.mjs';
+test('offline reservation review locates crossings and close edges without modifying either path',()=>{
+ const a={id:'a',layer:1,net:'first',width:6,x:0,y:0,X:30,Y:0};
+ const b={id:'b',layer:1,net:'next',width:4,x:7,y:-20,X:7,Y:20};
+ const other={...b,id:'second-side',layer:2};
+ const lines=[a],reserved=[b,other],before=structuredClone([lines,reserved]);
+ const {issues,nearest}=reviewRouteReservations(lines,reserved,4);
+ assert.deepEqual(issues,[{kind:'reserved-track-clearance',reserved:'b',net:'next',layer:1,track:'a',otherNet:'first',x:7,y:0,gapMil:-5,minimumMil:4}]);
+ assert.equal(nearest[1].track,null);
+ assert.deepEqual([lines,reserved],before);
+ const gap=y=>reviewRouteReservations(lines,[{...b,y,Y:y,X:15}],4);
+ assert.equal(gap(8).issues[0].gapMil,3);assert.equal(gap(9).issues.length,0);
+ assert.equal(reviewRouteReservations(lines,[{...b,net:a.net}],4).issues.length,0);
+ for(const bad of [[],[b,b],[{...b,width:NaN}],[{...b,angle:90}],[{...b,layer:0}],[{...b,Y:b.y}]])
+  assert.throws(()=>reviewRouteReservations(lines,bad,4));
+});
 test('route budgets count bends and lengths, ignoring reversed straight splits',()=>{
  const line=(id,x,y,X,Y)=>({id,net:'bus',layer:2,x,y,X,Y});
  const a=line('a',0,0,40,0),b=line('b',80,0,40,0),c=line('c',80,0,90,10);
@@ -19,6 +34,7 @@ test('saved line extension explicitly replaces the touched span without coalesci
  const end=part(20,30);
  const old=[part(0,10),part(10,20),part(10,20,1),part(20,30,1)];
  assert.deepEqual(joinTrackExtensions([...old,end],[end]),[old[0],part(10,30),old[2],old[3]]);
+ assert.deepEqual(joinTrackExtensions([...old,end],[end],(net,layer,[x])=>net==='n'&&layer===1&&x===20),[...old,end]);
  const tee=['n',1,6,20,0,20,10];
  assert.equal(joinTrackExtensions([...old,end,tee],[end]).length,6);
 });
@@ -170,4 +186,27 @@ test('native dangling track is resolved only at the exact added endpoint',()=>{
  const s={drc:{verified:true,findings:[finding]},routeLines:[{net:'n',layer:1,width:5,id:'a',x:0,y:0,X:2,Y:2}]};
  const check=x=>projectReconnected(s,{remove:{LINE:[],VIA:[]},moved:[],insert:{LINE:[['n',1,5,x,2,2,6]],VIA:[]}},[]).drc.findings;
  assert.deepEqual(check(2),[]);assert.deepEqual(check(3),[finding]);
+});
+
+import {measureLocalRoutes} from './pcb_route_limits.mjs';
+import {viaDrills} from './pcb_placement_qc.mjs';
+test('a local spine includes reversed splits, opposite-face branches and all net vias',()=>{
+ const limits=[{net:'a',layer:1,maxLengthMm:1.1}];
+ const track={id:'s',net:'a',layer:1,x:0,y:0,X:40,Y:0};
+ const via=(id,netName)=>({head:{type:'VIA',id},atom:{netName,centerX:40,centerY:0,holeDiameter:12}});
+ const base={routeLines:[track],viaDrills:viaDrills([via('other','b')]),fills:[]};
+ const check=props=>measureLocalRoutes({...base,...props},limits);
+ assert.deepEqual(check({}).issues,[]);
+ const branch={...track,id:'r',layer:2,x:60,X:40};
+ const result=check({routeLines:[track,branch],viaDrills:viaDrills([via('v','a')])});
+ assert.equal(result.measurements[0].lengthMm,1.524);
+ assert.deepEqual(result.issues[0].offLayer,[branch]);
+ assert.equal(result.issues[0].vias[0].id,'v');
+ assert.equal(check({viaDrills:viaDrills([via('v','a')])}).issues.length,1);
+ assert.equal(check({routeLines:[track,{...branch,layer:1}]}).issues.length,1);
+ assert.equal(check({fills:[{id:'f',netName:'a'}]}).issues[0].solids[0].id,'f');
+ assert.equal(check({routeLines:[]}).issues[0].kind,'missing-local-route');
+ assert.equal(check({viaDrills:viaDrills([via('v')])}).issues[0].kind,'unknown-via-net');
+ assert.throws(()=>check({viaDrills:undefined}),/evidence/);
+ assert.throws(()=>measureLocalRoutes(base,limits.concat(limits)),/duplicate/);
 });

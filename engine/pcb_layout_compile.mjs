@@ -1,25 +1,21 @@
-import {compileSolids} from './pcb_solid_transaction.mjs';
+import {compileSideChange} from './pcb_side_change.mjs';
+import {compileSolids,compareSolids} from './pcb_solid_transaction.mjs';
 import {compileMounting} from './pcb_mounting_transaction.mjs';
-import {compileLegends} from './pcb_legends.mjs';
-import {compileModel} from './pcb_model.mjs';
+import {compileLegends,compilePadLegends} from './pcb_legends.mjs';
+import {compileModel,compileModelSuppression} from './pcb_model.mjs';
 import {compileSignalSetup} from './pcb_signal_setup.mjs';
-import {restoreCopper} from './pcb_restore_copper.mjs';
+import {compileCopperProfile} from './pcb_copper_profile.mjs';
+import {restoreCopper,restoreAppend} from './pcb_restore_copper.mjs';
 import {compileReviewRepour} from './pcb_review_repour.mjs';
-import {compileCopper} from './pcb_copper_compile.mjs';
+import {checkSolidCopper} from './pcb_solid.mjs';
+import {compileCopper,validateCopper} from './pcb_copper_compile.mjs';
 import {createHash} from 'node:crypto';
 import {readRecords} from './source_transaction.mjs';
 import {viaDrills,boardFromOutlineSource,judgePcbPlacement,padOutlineClearance,PCB_DEFAULTS} from './pcb_placement_qc.mjs';
 
 export const pcbHash=text=>createHash('sha256').update(text).digest('hex');
-const normalize=a=>{const n=((a%360)+360)%360,q=Math.round(n/90)*90;return Math.abs(n-q)<1e-6?q%360:n;};
-const boxOf=points=>({minX:Math.min(...points.map(p=>p.x)),minY:Math.min(...points.map(p=>p.y)),maxX:Math.max(...points.map(p=>p.x)),maxY:Math.max(...points.map(p=>p.y))});
-export function projectPcbPoint(p,from,to){
- const angle=normalize(to.rotation-from.rotation);
- if(![0,90,180,270].includes(angle))throw Error('Only orthogonal PCB transforms are supported');
- const dx=p.x-from.x,dy=p.y-from.y;
- const [x,y]=angle===0?[dx,dy]:angle===90?[-dy,dx]:angle===180?[-dx,-dy]:[dy,-dx];
- return {x:to.x+x,y:to.y+y};
-}
+import {normalize,boxOf,applyPose,projectPcbPoint} from './pcb_pose.mjs';
+export {projectPcbPoint};
 export const projectPcbBox=(b,f,t)=>boxOf([[b.minX,b.minY],[b.minX,b.maxY],[b.maxX,b.minY],[b.maxX,b.maxY]].map(([x,y])=>projectPcbPoint({x,y},f,t)));
 const envelope=boxes=>({minX:Math.min(...boxes.map(b=>b.minX)),minY:Math.min(...boxes.map(b=>b.minY)),maxX:Math.max(...boxes.map(b=>b.maxX)),maxY:Math.max(...boxes.map(b=>b.maxY))});
 const serialize=rows=>rows.map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)).join('|\n');
@@ -92,19 +88,97 @@ function compileSilk({records,source,snapshot,plan}){
 
 // Orthogonal, measured-body attachment: no guessed footprint dimensions, no
 // trial enumeration, no live calls. Circuit roles and cell locations are input.
+// A layout reset is a complete, source-bound replacement of the old routing.
+// The manifest must enumerate every obsolete object, including derived copper.
+export function retireRouting(records,source,manifest) {
+ if(manifest.baseHash!==pcbHash(canonicalPcbSource(source))||!manifest.reason?.trim()||
+    !Array.isArray(manifest.objects)||!manifest.objects.length)throw Error('Missing or stale routing removal manifest');
+ const allowed=new Set(['LINE','VIA','TEARDROP','POUR','POURED','PAD','FILL','STRING']);
+ const required=new Set(['LINE','VIA','TEARDROP','POUR','POURED','PAD','FILL']);
+ const byId=new Map(records.map(r=>[r.head.id,r])),removed=new Set();
+ for(const {id,type} of manifest.objects){
+  const r=byId.get(id);
+  if(!r||removed.has(id)||r.head.type!==type||!allowed.has(type)||r.atom.locked||r.atom.parentId||
+    type==='PAD'&&r.atom.hole||type==='LINE'&&![1,2].includes(r.atom.layerId))
+   throw Error('Unsafe routing removal: '+id);
+  removed.add(id);
+ }
+ // The editor drops a net and its rule selector with its last primitive.
+ const padNets=new Set(records.filter(r=>r.head.type==='PAD_NET').map(r=>r.atom.padNet));
+ const oldNets=new Set(records.filter(r=>removed.has(r.head.id)).map(r=>r.atom.netName).filter(Boolean));
+ for(const net of oldNets)if(!padNets.has(net)){
+  if(records.some(r=>!removed.has(r.head.id)&&r.atom.netName===net))
+   throw Error('Net still in use: '+net);
+  for(const key of [['NET',net],['RULE_SELECTOR',['NET',net]]]){
+   const id=JSON.stringify(key);
+   if(byId.has(id))removed.add(id);
+  }
+ }
+ const keep=records.filter(r=>!removed.has(r.head.id));
+ for(const r of keep)if(required.has(r.head.type)||['REGION','ARC'].includes(r.head.type)||
+     removed.has(r.atom.parentId))throw Error('Residual geometry after routing removal: '+r.head.id);
+ records.splice(0,records.length,...keep);
+ return removed;
+}
+
 export function compilePcbLayout({source,snapshot,plan}){
  const records=readRecords(source),head=records.filter(r=>r.head.type==='DOCHEAD');
  if(head.length!==1||head[0].atom.docType!=='PCB'||head[0].atom.uuid!==snapshot.document.uuid)throw Error('PCB identity mismatch');
+ if(plan.kind==="padLegends")return compilePadLegends(source,snapshot,plan);
  if(['legends','moveLegends'].includes(plan.kind))return compileLegends(source,snapshot,plan);
+ if(plan.kind==='restoreSolids'){
+  const {target,evidence,attempt,failedPlan:failed,residue}=plan;
+  if(failed.kind!=='solidCopper'||!failed.incremental||!(failed.planePadIds?.length||failed.completeRail?.padIds?.length)||failed.remove?.length||
+     !evidence.drc?.verified||!snapshot.drc?.verified||evidence.document.uuid!==snapshot.document.uuid||
+     evidence.document.parentProjectUuid!==snapshot.document.parentProjectUuid||plan.placementMethod)
+   throw Error('Missing frozen reference-plane evidence');
+  const replay=compilePcbLayout({source:target,snapshot:evidence,plan:failed});
+  if(replay.source!==attempt||!replay.report.deterministicPass)throw Error('Unverified solid candidate');
+  const fills=residue.deviations.filter(d=>d.type==='FILL'&&d.actual).map(d=>d.id);
+  const vias=failed.stitches.map(([net,x,y])=>residue.deviations.find(d=>d.type==='VIA'&&
+   d.actual?.netName===net&&d.actual.centerX===x&&d.actual.centerY===y)?.id);
+  compareSolids(target,source,failed,[...fills,...vias],canonicalPcbSource);
+  const policy=failed.policy;
+  return {source:target,snapshot:evidence,policy,restoreSolids:{fills,vias,...(failed.completeRail?{undoRail:true}:{})},
+   baselineReport:judgePcbPlacement(snapshot,policy),report:judgePcbPlacement(evidence,policy)};
+ }
  if(plan.kind==='solidCopper')return compileSolids({source,snapshot,records,plan});
  if(plan.kind==='mountingHoles')return compileMounting(source,snapshot,plan);
  if(plan.kind==='model')return compileModel(source,snapshot,plan);
+ if(plan.kind==='suppressModels')return compileModelSuppression(source,snapshot,plan);
+ if(plan.kind==='sideChange')return compileSideChange(records,snapshot,plan,serialize);
  if(plan.kind==='signalSetup')return compileSignalSetup(source,snapshot,plan);
+ if(plan.kind==='copperProfile')return compileCopperProfile(records,snapshot,plan,serialize);
  if(plan.kind==='restoreCopper')return restoreCopper({records,source,snapshot,plan},canonicalPcbSource,pcbHash);
+ if(plan.kind==='restoreAppend')return restoreAppend({records,source,snapshot,plan},pcbHash);
  if(plan.kind==='reviewRepour')return compileReviewRepour({source,snapshot,plan},s=>pcbHash(canonicalPcbSource(s)));
  if(plan.kind==='silk')return compileSilk({records,source,snapshot,plan});
+ if(plan.kind==='copper'&&plan.entry){
+  const {regions,stitches}=plan.entry;
+  if(!plan.completeNets?.includes(plan.planes?.[0]?.[0])||!stitches?.length||
+     !Array.isArray(regions)||regions.some(r=>!plan.completeNets.includes(r.net)))
+   throw Error('Power entry requires complete nets including the reference plane');
+  const initial=compileSolids({records,source,snapshot,plan:{kind:'solidCopper',incremental:true,
+   remove:[],regions,stitches,policy:plan.policy,pairs:plan.pairs}});
+  if(!initial.report.deterministicPass)throw Error('Power entry rejected '+JSON.stringify(initial.report.results.filter(r=>!r.pass)).slice(0,650));
+  const next=compileCopper({records:readRecords(initial.source).filter(r=>r.head.type!=='VIA'),source,
+   snapshot:initial.snapshot,plan:{...plan,policy:initial.policy,vias:[...stitches,...plan.vias]}});
+  next.baselineReport=judgePcbPlacement(snapshot,next.policy);
+  return next;
+ }
  if(plan.kind==='copper')return compileCopper({records,source,snapshot,plan});
- if(records.some(r=>['LINE','VIA','POUR','FILL','REGION'].includes(r.head.type)&&[1,2].includes(r.atom.layerId)))throw Error('Existing copper requires a routing-aware transform');
+ let removed;
+ if(plan.retireRouting){
+  if(plan.kind)throw Error('Routing removal requires a complete placement');
+  removed=retireRouting(records,source,plan.retireRouting);
+ }
+ if(plan.preserveSolids){
+  if(removed||plan.placementMethod!=='commandGroup'||!snapshot.drc?.verified||
+    !snapshot.fills?.length||plan.policy?.solidCopper?.length!==snapshot.fills.length||
+    checkSolidCopper(snapshot,plan.policy.solidCopper).length||
+    records.some(r=>['LINE','ARC','VIA','POUR','POURED','REGION','PAD'].includes(r.head.type)))
+   throw Error('Require an exact unrouted solid copper baseline');
+ }else if(records.some(r=>['LINE','VIA','POUR','FILL','REGION'].includes(r.head.type)&&[1,2].includes(r.atom.layerId)))throw Error('Existing copper requires a routing-aware transform');
  const byId=new Map(records.map(r=>[r.head.id,r]));
  const byRef=new Map(snapshot.components.map(c=>[c.ref,c]));
  if(byRef.size!==snapshot.components.length)throw Error('Duplicate PCB designator');
@@ -112,21 +186,15 @@ export function compilePcbLayout({source,snapshot,plan}){
  const grid=plan.gridMil??PCB_DEFAULTS.gridMil;
  if(!Number.isFinite(grid)||grid<=0)throw Error('Invalid placement grid');
  const snap=v=>sourceNumber(Math.round(v/grid)*grid);
- const move=(ref,pose,annotationSide)=>{
+ const move=(ref,pose,annotationSide,layer)=>{
+
   const c=byRef.get(ref),record=c&&byId.get(c.id);
   if(!c||!record||record.head.type!=='COMPONENT'||placed.has(ref))throw Error(`Unknown or repeated placement: ${ref}`);
-  if(!c.pads?.length||!c.bbox)throw Error(`Incomplete footprint geometry: ${ref}`);
-  if(Math.abs(record.atom.x-c.x)>0.001||Math.abs(record.atom.y-c.y)>0.001||normalize(record.atom.angle)!==normalize(c.rotation))throw Error(`Stale footprint pose: ${ref}`);
-  if(![pose.x,pose.y,pose.rotation].every(Number.isFinite))throw Error(`Invalid placement pose: ${ref}`);
-  const to={x:snap(pose.x),y:snap(pose.y),rotation:normalize(pose.rotation)};
-  const f={x:c.x,y:c.y,rotation:c.rotation};
-  const next={...c,...to,bbox:projectPcbBox(c.bbox,f,to),pads:c.pads.map(p=>{
-   if(!p.bbox||![p.x,p.y].every(Number.isFinite))throw Error(`Incomplete pad geometry: ${ref}/${p.number}`);
-   return {...p,...projectPcbPoint(p,f,to),bbox:projectPcbBox(p.bbox,f,to)};
-  })};
-  record.atom={...record.atom,x:to.x,y:to.y,angle:to.rotation};
-  for(const a of records.filter(r=>r.head.type==='ATTR'&&r.atom.parentId===c.id)){
-   if(Number.isFinite(a.atom.x)&&Number.isFinite(a.atom.y)){const p=projectPcbPoint(a.atom,f,to);a.atom={...a.atom,x:sourceNumber(p.x),y:sourceNumber(p.y)};}
+  const originalAngle=record?.atom.angle;
+  const next=applyPose(records,record,c,pose,layer,plan.placementMethod,snap);
+  if(plan.preserveFixedLabels&&normalize(originalAngle)===next.rotation&&next.layer===c.layer){
+   record.atom.angle=originalAngle;
+   next.rotation=c.rotation;
   }
   placed.set(ref,{component:next,annotationSide:annotationSide||'top'});
   return next;
@@ -136,7 +204,11 @@ export function compilePcbLayout({source,snapshot,plan}){
   for(const op of cell.placements||[]){
    let pose;
    if(op.at){if(members.length)throw Error('Only a cell anchor may have absolute coordinates');pose={x:op.at[0],y:op.at[1],rotation:op.rotation??0};}
-   else{
+   else if(op.offset){
+    const origin=placed.get(members[0])?.component;
+    if(!origin||op.offset.length!==2||!op.offset.every(Number.isFinite))throw Error('Invalid cell offset');
+    pose={x:origin.x+op.offset[0],y:origin.y+op.offset[1],rotation:op.rotation??0};
+   }else{
     const target=placed.get(op.to)?.component,c=byRef.get(op.ref);
     if(!target||!members.includes(op.to)||!c)throw Error('Attachment requires a preceding same-cell component');
     const rotation=op.rotation??0,b=projectPcbBox(c.bbox,c,{x:0,y:0,rotation});
@@ -157,7 +229,13 @@ export function compilePcbLayout({source,snapshot,plan}){
     if(['right','left'].includes(op.side))y+=offset;else x+=offset;
     pose={x,y,rotation};
    }
-   move(op.ref,pose,op.annotationSide);members.push(op.ref);
+   move(op.ref,pose,op.annotationSide,op.layer);members.push(op.ref);
+   if(op.annotationOffset!==undefined){
+    const offset=op.annotationOffset;
+    if(!Array.isArray(offset)||offset.length!==2||!offset.every(Number.isFinite)||plan.policy?.assemblyOnly?.includes(op.ref))
+     throw Error('Invalid designator offset: '+op.ref);
+    placed.get(op.ref).annotationOffset=offset;
+   }
   }
   if(!members.length)throw Error('Empty functional cell');
   cells.push({id:cell.id,module:cell.module||cell.id,members,box:envelope(members.map(ref=>placed.get(ref).component.bbox))});
@@ -165,19 +243,49 @@ export function compilePcbLayout({source,snapshot,plan}){
  if(placed.size!==byRef.size)throw Error(`Unplaced components: ${[...byRef.keys()].filter(r=>!placed.has(r)).join(',')}`);
  const components=[...placed.values()].map(p=>p.component),designators=[];
  for(const c of components){
-  const matches=snapshot.designators.filter(a=>a.parent===c.id&&a.visible===true&&a.value===c.ref);
-  if(matches.length!==1||!matches[0].bbox)throw Error(`Measured visible designator required: ${c.ref}`);
+  const reveal=removed&&plan.retireRouting.reveal?.includes(c.ref);
+  const omit=plan.policy?.assemblyOnly?.includes(c.ref);
+  const matches=snapshot.designators.filter(a=>a.parent===c.id&&(a.visible===true||reveal||omit)&&a.value===c.ref);
+  if(matches.length!==1||(!omit&&!matches[0].bbox))throw Error(`Measured visible designator required: ${c.ref}`);
   const old=matches[0],record=byId.get(old.id);
   if(!record||record.atom.value!==old.value||Math.abs(record.atom.fontSize-old.fontSize)>0.0001)throw Error(`Designator source/geometry mismatch: ${c.ref}`);
+  if(omit){
+   if(plan.placementMethod!=='commandGroup'||record.atom.key!=='Designator'||record.atom.locked)
+    throw Error('Invalid assembly label '+c.ref);
+   const x=c.x,y=c.y;
+   record.atom={...record.atom,x,y,angle:0,origin:'LEFT_BOTTOM',valueVisible:false};
+   designators.push({...old,x,y,visible:false,layer:c.layer+2,rotation:0,alignMode:3,bbox:null});
+   continue;
+  }
+  const prior=byRef.get(c.ref);
+  if(plan.preserveFixedLabels&&plan.policy?.preservedPositions?.[c.ref]&&old.visible&&
+     prior.x===c.x&&prior.y===c.y&&prior.rotation===c.rotation&&prior.layer===c.layer){
+    if(![old.x,old.y].every(Number.isFinite)||Math.hypot(old.x-record.atom.x,old.y-record.atom.y)>.001)
+      throw Error('Stale fixed label '+c.ref);
+    designators.push({...old});
+    continue;
+  }
+  if(reveal&&!old.visible){
+   // Reserve a full em per ASCII glyph and two strokes for the default
+   // vector font. Live acceptance always checks the measured, visible box.
+   const a=record.atom;
+   if(a.fontFamily!=='default'||a.locked||a.bold||a.italic||a.keyVisible||a.valueVisible||
+      a.key!=='Designator'||!/^\w+$/.test(c.ref)||!(a.fontSize>0&&a.strokeWidth>0))
+    throw Error('Cannot reserve hidden label: '+c.ref);
+   a.valueVisible=true;
+   matches[0]={...old,visible:true,rotation:0,bbox:{minX:0,minY:0,maxX:a.fontSize*c.ref.length+2*a.strokeWidth,maxY:a.fontSize}};
+  }
   const rotated=normalize(old.rotation)%180!==0;
-  const w=rotated?old.bbox.maxY-old.bbox.minY:old.bbox.maxX-old.bbox.minX;
-  const h=rotated?old.bbox.maxX-old.bbox.minX:old.bbox.maxY-old.bbox.minY;
+  const w=reveal&&!old.visible?matches[0].bbox.maxX:rotated?old.bbox.maxY-old.bbox.minY:old.bbox.maxX-old.bbox.minX;
+  const h=reveal&&!old.visible?matches[0].bbox.maxY:rotated?old.bbox.maxX-old.bbox.minX:old.bbox.maxY-old.bbox.minY;
   const side=placed.get(c.ref).annotationSide,b=c.bbox,gap=5;
   let x=(b.minX+b.maxX-w)/2,y=b.maxY+gap;
   if(side==='bottom')y=b.minY-gap-h;
   else if(side==='left'){x=b.minX-gap-w;y=(b.minY+b.maxY-h)/2;}
   else if(side==='right'){x=b.maxX+gap;y=(b.minY+b.maxY-h)/2;}
   else if(side!=='top')throw Error('Invalid designator side');
+  const offset=placed.get(c.ref).annotationOffset;
+  if(offset){x=c.x+offset[0];y=c.y+offset[1];}
   x=sourceNumber(x);y=sourceNumber(y);
   // Re-measured footprint boxes can shift a half-step rounding tie by one
   // source unit. Keep the exact saved anchor when recompiling a fixed pose.
@@ -186,27 +294,35 @@ export function compilePcbLayout({source,snapshot,plan}){
    x=sourceNumber(old.x);y=sourceNumber(old.y);
   }
   record.atom={...record.atom,x,y,angle:0,origin:'LEFT_BOTTOM'};
-  designators.push({...old,x,y,rotation:0,alignMode:3,bbox:{minX:x,minY:y,maxX:x+w,maxY:y+h}});
+  designators.push({...matches[0],x,y,layer:c.layer+2,rotation:0,alignMode:3,bbox:{minX:x,minY:y,maxX:x+w,maxY:y+h}});
  }
  for(const cell of cells){
   const ids=new Set(cell.members.map(r=>placed.get(r).component.id));
-  const box=envelope([cell.box,...designators.filter(a=>ids.has(a.parent)).map(a=>a.bbox)]),module=modules.find(m=>m.id===cell.module);
+  const box=envelope([cell.box,...designators.filter(a=>ids.has(a.parent)&&a.visible).map(a=>a.bbox)]),module=modules.find(m=>m.id===cell.module);
   if(module)module.box=envelope([module.box,box]);else modules.push({id:cell.module,box});
  }
- const content=envelope([...components,...designators].map(c=>c.bbox)),pad=plan.board?.marginMil??40;
+ const content=envelope([...components,...designators.filter(a=>a.visible)].map(c=>c.bbox)),pad=plan.board?.marginMil??40;
  if(pad<PCB_DEFAULTS.boardEdgeMil)throw Error('Insufficient board-edge margin');
  const {minX,minY,maxX,maxY}=plan.board?.bbox??{
   minX:Math.floor((content.minX-pad)/grid)*grid,maxY:Math.ceil((content.maxY+pad)/grid)*grid,
   maxX:Math.ceil((content.maxX+pad)/grid)*grid,minY:Math.floor((content.minY-pad)/grid)*grid};
  if(![minX,minY,maxX,maxY].every(Number.isFinite)||Math.min(maxX-minX,maxY-minY)<=2*PCB_DEFAULTS.cornerRadiusMil)
   throw Error('Invalid mechanical outline');
- const outline=['R',minX,maxY,maxX-minX,maxY-minY,0,sourceNumber(PCB_DEFAULTS.cornerRadiusMil)];
+ let outline=['R',minX,maxY,maxX-minX,maxY-minY,0,sourceNumber(PCB_DEFAULTS.cornerRadiusMil)];
  const outlines=records.filter(r=>r.head.type==='POLY'&&r.atom.layerId===11);
  if(outlines.length>1)throw Error('Multiple PCB outlines require an explicit mechanical repair');
- if(outlines.length===1){
+ if(plan.board?.preserveOutline===true){
+  const original=outlines[0]?.atom.path,measured=boardFromOutlineSource(original);
+  if(!measured?.bbox||!plan.board.bbox||snapshot.outlineCoverage?.complete!==true||
+     JSON.stringify(original)!==JSON.stringify(snapshot.board?.source)||
+     Object.entries(measured.bbox).some(([k,v])=>v!==plan.board.bbox[k]||v!==snapshot.board.bbox[k]))
+    throw Error('Preserving the mechanical outline requires an exact measured datum');
+  outline=original;
+ }else if(outlines.length===1){
   const line=outlines[0].atom;
   // PrimitivePolyline.modify emits a normal closed polygon on the mechanical layer.
   outlines[0].atom={...line,path:outline,...(plan.placementMethod==='commandGroup'&&line.polyType==='BOARD_OUTLINE'?{polyType:'NORMAL'}:{})};
+  if(removed&&plan.placementMethod==='commandGroup')outlines[0].atom.zIndex=-1;
  }
  else{
   const id=pcbHash(snapshot.document.uuid+':board-outline').slice(0,16);
@@ -215,11 +331,17 @@ export function compilePcbLayout({source,snapshot,plan}){
    atom:{partitionId:'',groupId:0,netName:'',layerId:11,width:10,path:outline,locked:false,zIndex:1,...(plan.placementMethod==='commandGroup'?{specialColor:null}:{}),polyType:'BOARD_OUTLINE'}});
  }
  const candidate={...snapshot,components,designators,board:boardFromOutlineSource(outline),outlineCoverage:{sourceCount:1,supportedCount:1,complete:true},visualReview:{status:'required'}};
+ if(removed)for(const key of ['routeLines','viaDrills','freePads','markingBoxes','fills','regions'])
+  candidate[key]=(candidate[key]||[]).filter(o=>!removed.has(o.id));
  const policy={...plan.policy,stage:'placement',gridMil:grid,modules,cells};
  delete policy.visualReview;
  const projected=[],deviceProofs=[];
  const findings=candidate.drc?.findings;
  const prediction=Array.isArray(findings)?findings.filter(f=>{
+  if(removed?.has(f.obj1)&&!f.obj2&&f.errorType==='No Connection'||
+     removed&&f.errorType==='Safe Spacing'&&(removed.has(f.obj1)||removed.has(f.obj2))){
+   projected.push({retired:[f.obj1,f.obj2].filter(id=>removed.has(id)),finding:f});return false;
+  }
   const proof=projectEdgeFinding(f,records,outlines[0],candidate.board,components,byRef);
   if(proof)projected.push(proof);
   const pair=projectDeviceFinding(f,records,components,byRef);
@@ -227,6 +349,11 @@ export function compilePcbLayout({source,snapshot,plan}){
   return !proof&&!pair;
  }):findings;
  const report=judgePcbPlacement({...candidate,drc:{...candidate.drc,findings:prediction}},policy),baselineReport=judgePcbPlacement(snapshot,policy);
+ if(plan.preserveSolids){
+  const issues=preservedSolidIssues(snapshot,candidate,source);
+  report.results.push({id:'PCB-FIXED-COPPER',pass:!issues.length,deviations:issues});
+  report.deviationCount+=issues.length;report.deterministicPass&&=!issues.length;
+ }
  report.projectedEdgeClearances=projected;
  report.projectedDeviceClearances=deviceProofs;
  const candidateSource=serialize(records);
@@ -239,6 +366,13 @@ export function compilePcbLayout({source,snapshot,plan}){
 export function canonicalPcbSource(source){
  const rows=readRecords(source).map(({head,atom})=>{
   head={...head};delete head.ticket;
+  // The editor recalculates generated pour vertices on reopen. Limit
+  // floating-point normalization to these derived coordinates, never POUR,
+  // FILL, traces, layer data or the physical footprint geometry.
+  if(head.type==='POURED'&&Array.isArray(atom.pourFill)){
+   const vertex=v=>Array.isArray(v)?v.map(vertex):Number.isFinite(v)?+v.toFixed(9):v;
+   atom={...atom,pourFill:atom.pourFill.map(p=>Array.isArray(p?.path)?{...p,path:vertex(p.path)}:p)};
+  }
   // A standalone solid has no bridge references. The online archive writes
   // [null] for this empty slot, and the editor reopens it as null.
   if(head.type==='FILL'&&atom.fillStyle==='SOLID'&&atom.isBridgingCopper===false&&atom.netName&&
@@ -265,4 +399,22 @@ export function equivalentPcbSource(left,right){
  };
  const l=JSON.parse(a),r=JSON.parse(b);
  return l.length===r.length&&l.every((v,i)=>v.head.type==='POURED'?same(v,r[i]):JSON.stringify(v)===JSON.stringify(r[i]));
+}
+
+// A placement may keep an existing open island for later stitching, but may
+// neither detach a terminal nor introduce a new clearance failure.
+export function preservedSolidIssues(before,after,source){
+ const check=s=>validateCopper(s,source,{kind:'solidCopper',incremental:true,pairs:[]},null,true);
+ const open=new Set(check(before).filter(d=>d.kind==='unbridged-power-region').map(d=>d.id));
+ const findings=check(after).filter(d=>d.kind!=='unbridged-power-region'||!open.has(d.id));
+ const poses=new Map(after.components.map(c=>[c.ref,c]));
+ for(const c of before.components)for(const p of c.pads)for(const f of before.fills){
+  if(f.netName!==p.net||![12,f.layerId].includes(p.layer))continue;
+  const [,x,y,w,h]=f.path[0],b=p.bbox;
+  if(b.maxX<x||b.minX>x+w||b.maxY<y-h||b.minY>y)continue;
+  const q=poses.get(c.ref)?.pads.find(t=>t.id===p.id);
+  if(!q||q.net!==p.net||q.layer!==p.layer||Object.keys(b).some(k=>Math.abs(q.bbox[k]-b[k])>.001))
+   findings.push({kind:'displaced-copper-anchor',ref:c.ref,pad:p.number,fill:f.id,box:b});
+ }
+ return findings;
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {restoreDocument} from './document_restore.mjs';
+import {restoreDocument,assertPcbSwitch} from './document_restore.mjs';
 
 const target={uuid:'original-page',parentProjectUuid:'original-project',documentType:1,tabId:'original-tab'};
 function platform({project='original-project',doc={...target},tab=true,openProject=true,wrongParent=false,emptyTree=false}={}){
@@ -47,4 +47,34 @@ test('a matching project UUID with an unloaded document tree blocks ghost-tab cr
   const p=platform({project:'other-project',doc:null,tab:false,emptyTree:true});
   await assert.rejects(restoreDocument(p.eda,target,options),/document tree unavailable.*reconnect/);
   assert.deepEqual(p.calls,[['project',target.parentProjectUuid]]);
+});
+
+test('session navigation checks the sole current PCB, saved state and bound destination',()=>{
+  const from={uuid:'a',parentProjectUuid:'b',documentType:3};
+  const dest={...from,uuid:'c',parentProjectUuid:'d'};
+  const tab={type:'pcb',active:true,uuid:'a'};
+  const state={ok:true,project:{uuid:'b'},documents:[tab]};
+  const check=(s=state,t=dest,c={pass:true})=>assertPcbSwitch(s,from,t,c);
+  check();
+  for(const documents of [[],[tab,tab],[{...tab,dirty:true}],[{...tab,saved:false}],[{...tab,uuid:'other'}]])
+    assert.throws(()=>check({...state,documents}),/blocked/);
+  assert.throws(()=>check(state,dest,{pass:false}),/blocked/);
+  assert.throws(()=>check(state,target),/destination/);
+  assertPcbSwitch(state,from,target,{pass:true},1);
+  assert.throws(()=>assertPcbSwitch(state,from,dest,{pass:true},1),/destination/);
+  assert.throws(()=>assertPcbSwitch(state,from,target,{pass:false},1),/blocked/);
+  assert.throws(()=>assertPcbSwitch(state,from,{...target,documentType:2},{pass:true},2),/destination/);
+});
+
+import {focusProjectPcb} from './document_restore.mjs';
+test('a closed board requires unique online project membership before opening',async()=>{
+ const pcb={uuid:'pcb',parentProjectUuid:'p',documentType:3};
+ const boards=[{pcb}];
+ const eda={sys_Environment:{isOnlineMode:()=>true},dmt_Project:{getCurrentProjectInfo:async()=>({uuid:'p'})},
+   dmt_SelectControl:{getCurrentDocumentInfo:async()=>({parentProjectUuid:'p'})},dmt_Board:{getAllBoardsInfo:async()=>boards}};
+ const open=(t=pcb)=>focusProjectPcb(eda,t,async(e,d)=>d);
+ assert.equal(await open(),pcb);
+ await assert.rejects(open({...pcb,parentProjectUuid:'q'}),/unique PCB/);
+ await assert.rejects(open({...pcb,uuid:'other'}),/unique PCB/);
+ boards.push({pcb});await assert.rejects(open(),/unique PCB/);
 });

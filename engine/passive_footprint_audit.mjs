@@ -93,6 +93,26 @@ export function transplantFootprintGeometry(templateSource, donorSource, { uuid 
 
 function padBox(pad, legacy = false) {
 	const shape = pad?.defaultPad;
+	// These polygon vertices are already in footprint coordinates. Only a
+	// closed, unrotated linear contour provides a proven envelope here.
+	if (shape?.padType === 'POLYGON') {
+		const p = shape.path;
+		if (!Array.isArray(p) || p.length < 9 || p.length % 2 !== 1 || p[2] !== 'L' ||
+			(pad.padAngle ?? 0) !== 0 || (legacy && (pad.relativeAngle ?? 0) !== 0) ||
+			p[0] !== p.at(-2) || p[1] !== p.at(-1)) return null;
+		const coords = [p[0], p[1], ...p.slice(3)];
+		if (!coords.every(Number.isFinite) || ![pad.centerX,pad.centerY].every(Number.isFinite)) return null;
+		let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, area = 0;
+		for (let i = 0; i < coords.length; i += 2) {
+			const x = coords[i], y = coords[i+1];
+			minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+			minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+			if (i) area += coords[i-2]*y - coords[i-1]*x;
+		}
+		if (!Number.isFinite(area) || !area || pad.centerX < minX || pad.centerX > maxX ||
+			pad.centerY < minY || pad.centerY > maxY) return null;
+		return {minX, minY, maxX, maxY};
+	}
 	if (!shape || !Number.isFinite(shape.width) || !Number.isFinite(shape.height)) return null;
 	const cx = Number(pad.centerX), cy = Number(pad.centerY);
 	if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;

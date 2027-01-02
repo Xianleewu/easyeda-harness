@@ -116,7 +116,7 @@ export function netsFromEasyEdaNetlist(raw) {
 // Native netlists span the project. The candidate can replay geometry only
 // for the active sheet. Partition using the captured source BEFORE any edits,
 // so deletion or renaming cannot turn a local pin into an off-sheet pin.
-export function verifiedRemoteNets(raw, geometry, baselineSource, candidateSource, expected) {
+export function verifiedRemoteNets(raw, geometry, baselineSource, candidateSource, expected, symbols={}) {
   const count=Number(geometry?.sheetEvidence?.attrs?.find(a=>a.key==='@Page Count')?.value);
   if (!raw?.projectId || !Number.isInteger(count) || count<2) return {};
   const refs=new Map();
@@ -136,15 +136,19 @@ export function verifiedRemoteNets(raw, geometry, baselineSource, candidateSourc
     }
     return attrs;
   };
-  const baseline=parts(baselineSource),local=new Set();
+  const baseline=parts(baselineSource),local=new Set(),ids=new Set();
   for (const c of geometry.components||[]) {
     const ref=c.designator,id=refs.get(ref),src=baseline.get(c.id);
-    if(!id||local.has(ref)||src?.Designator!==ref||src['Unique ID']!==id||
+    if(local.has(ref)){
+      if(!Object.hasOwn(symbols,ref))throw Error('Unverified sheet identity: '+ref);
+      splitUnitPins({[ref]:symbols[ref]},raw,geometry,baselineSource,candidateSource,expected);
+    }
+    if(!id||ids.has(c.id)||src?.Designator!==ref||src['Unique ID']!==id||
       c.attrs?.find(a=>a.key==='Unique ID')?.value!==id)
       throw Error(`Unverified sheet identity: ${ref}`);
-    local.add(ref);
+    ids.add(c.id);local.add(ref);
   }
-  if(!local.size || [...baseline.values()].filter(a=>a.Designator).length!==local.size)
+  if(!local.size || [...baseline.values()].filter(a=>a.Designator).length!==ids.size)
     throw Error('Incomplete sheet designator coverage');
   const remote={},otherIds=new Set(),original=netsFromEasyEdaNetlist(raw);
   for(const [ref,id] of refs)if(!local.has(ref)){
@@ -154,6 +158,69 @@ export function verifiedRemoteNets(raw, geometry, baselineSource, candidateSourc
   for(const a of parts(candidateSource).values())
     if(Object.hasOwn(remote,a.Designator)||otherIds.has(a['Unique ID']))throw Error(`Off-sheet identity collision: ${a.Designator}`);
   return remote;
+}
+
+// A project netlist combines the units of a split symbol. Only inherit pins
+// proven to belong to different units, never a missing local pin.
+export function splitUnitPins(symbols,raw,geometry,before,after,nets){
+  const local=structuredClone(nets),remote={};
+  for(const [ref,source] of Object.entries(symbols??{})){
+    const reject=()=>{throw Error('Unverified split symbol pin coverage: '+ref);};
+    const live=geometry.components.filter(c=>c.designator===ref);
+    const props=Object.values(raw?.components??{}).find(c=>c.props?.Designator===ref)?.props;
+    if(!raw?.projectId||!live.length||!props?.Symbol||!props.Device||!props['Unique ID']||
+      !local[ref]||Number(geometry.sheetEvidence?.attrs?.find(a=>a.key==='@Page Count')?.value||0)<2)reject();
+    const unit=(rows,id)=>{
+      const placed=rows.filter(r=>r.head.type==='COMPONENT'&&r.head.id===id);
+      if(placed.length!==1)reject();
+      for(const key of ['Designator','Unique ID','Symbol','Device']){
+        const found=rows.filter(r=>r.head.type==='ATTR'&&r.atom.parentId===id&&r.atom.key===key);
+        if(found.length!==1||found[0].atom.value!==props[key])reject();
+      }
+      return placed[0].atom.partId;
+    };
+    const initial=readRecords(before),candidate=readRecords(after),rows=readRecords(source);
+    const owners=new Map();
+    for(const c of live){
+      const own=unit(initial,c.id);
+      if(!own||owners.has(own)||unit(candidate,c.id)!==own)reject();
+      owners.set(own,{component:c,numbers:new Set()});
+    }
+    for(const records of [initial,candidate]){
+      for(const key of ['Unique ID','Designator']){
+        const selected=records.filter(r=>r.head.type==='ATTR'&&r.atom.key===key&&r.atom.value===props[key]);
+        if(selected.length!==live.length)reject();
+      }
+    }
+    const docs=rows.filter(r=>r.head.type==='DOCHEAD'),parts=new Set(rows.filter(r=>r.head.type==='PART').map(r=>r.head.id));
+    if(docs.length!==1||docs[0].atom.docType!=='SYMBOL'||
+      docs[0].atom.uuid!==props.Symbol||parts.size<2||[...owners.keys()].some(id=>!parts.has(id)))reject();
+    const numbers=rows.filter(r=>r.head.type==='ATTR'&&r.atom.key==='Pin Number');
+    const pins=rows.filter(r=>r.head.type==='PIN'),seen=new Set();
+    if(!pins.length||numbers.length!==pins.length||pins.length!==Object.keys(local[ref]).length)reject();
+    remote[ref]={};
+    for(const {head,atom} of pins){
+      const match=numbers.filter(r=>r.atom.parentId===head.id),n=String(match[0]?.atom.value??'');
+      if(!head.id||!parts.has(atom.partId)||match.length!==1||match[0].atom.partId!==atom.partId||
+        !n||seen.has(n)||!Object.hasOwn(local[ref],n))reject();
+      seen.add(n);
+      if(owners.has(atom.partId)){owners.get(atom.partId).numbers.add(n);continue;}
+      if(local[ref][n]!==netsFromRawPin(raw,props,n))reject();
+      remote[ref][n]=local[ref][n];
+      delete local[ref][n];
+    }
+    for(const {component,numbers} of owners.values()){
+      if(!numbers.size||numbers.size!==component.pins.length||
+        !isDeepStrictEqual(numbers,new Set(component.pins.map(p=>String(p.num)))))reject();
+    }
+  }
+  return {local,remote};
+}
+
+function netsFromRawPin(raw,props,n){
+  const info=raw.components[props['Unique ID']]?.pinInfoMap?.[n];
+  if(!info)throw Error('Unknown remote symbol pin '+n);
+  return info.net??'';
 }
 
 export function inheritedFlagNames(before,after,baseline,types){
@@ -173,7 +240,9 @@ export function inheritedFlagNames(before,after,baseline,types){
     if(!rows?.has(id)||flag.type!=='netflag'||!flag.net||!isDeepStrictEqual(rows,b.get(id)))continue;
     const values=[...rows.values()];
     const name=values.find(v=>v.key==='Global Net Name')||values.find(v=>v.key==='Name');
-    if((name?.value===null||(name?.key==='Name'&&name.value===flag.net))&&types[id]==='netflag'&&
+    const uncaptioned=!name&&flag.nameVisible===false&&flag.bbox&&
+       ['minX','maxX','minY','maxY'].every(k=>Number.isFinite(flag.bbox[k]));
+    if((uncaptioned||name?.value===null||(name?.key==='Name'&&name.value===flag.net))&&types[id]==='netflag'&&
        ['Symbol','Device'].every(k=>values.some(v=>v.key===k&&v.value)))names.set(id,flag.net);
   }
   for(const s of baseline.shortSymbols||[]){
@@ -437,8 +506,9 @@ export async function runCandidatePreflight({ candidateSource, baselineSource, p
   const candidateExpectedNets=plan?.initialBuild === true
     ? structuredClone(baselineNets)
     : applyVerifiedPinNetChanges(baselineNets,plan?.pinNetChanges,{verifiedRemovedRefs:catalogBindings.rows.filter(r=>r.disposition==='authorized-removal'&&r.conform).map(r=>r.designator),verifiedAddedRefs:catalogBindings.rows.filter(r=>r.disposition==='added-clone'&&r.conform).map(r=>r.designator)});
-  const remoteNets=verifiedRemoteNets(authoritativeNetlist,baselineGeometry,baselineSource,candidateSource,candidateExpectedNets);
+  const remoteNets=verifiedRemoteNets(authoritativeNetlist,baselineGeometry,baselineSource,candidateSource,candidateExpectedNets,plan?.splitSymbolSources);
   const sheetNets=Object.fromEntries(Object.entries(candidateExpectedNets).filter(([ref])=>!Object.hasOwn(remoteNets,ref)));
+  const units=splitUnitPins(plan?.splitSymbolSources,authoritativeNetlist,baselineGeometry,baselineSource,candidateSource,sheetNets);
   const remoteDonors=Object.fromEntries(catalogBindings.rows.filter(r=>r.repair?.remoteDonor)
     .map(r=>[r.designator,r.repair.remoteDonor]));
   const remoteParts=Object.fromEntries(Object.values(authoritativeNetlist?.components||{})
@@ -447,9 +517,18 @@ export async function runCandidatePreflight({ candidateSource, baselineSource, p
     measuredReplacements(candidateSource,plan.candidateComponentReadback,catalogBindings.rows,baselineGeometry,candidateExpectedNets):new Map();
   const prediction = typeof plan?.predictCandidate === 'function'
     ? await plan.predictCandidate(candidateSource,{baselineSource,baselineGeometry,authoritativeNetlist,baselineNets,candidateExpectedNets})
-    : predictSourceCandidate(candidateSource,{baselineSource,baselineGeometry,baselineNets:sheetNets,componentTypes,remoteParts,remoteDonors,measuredParts,
+    : predictSourceCandidate(candidateSource,{baselineSource,baselineGeometry,baselineNets:units.local,componentTypes,remoteParts,remoteDonors,measuredParts,
 		resolvedAttributesByRef:verifiedCatalogResolvedAttributes(plan?.catalogBindingRepairs)});
   if (!prediction?.model || !prediction?.nets) throw new Error('Candidate predictor must return complete {model,nets} evidence');
+  for(const [ref,more] of Object.entries(units.remote)){
+    const pins=prediction.model.components.filter(c=>c.designator===ref);
+    const original=baselineGeometry.components.filter(c=>c.designator===ref);
+    const identities=group=>group.map(c=>[c.id,c.pins.map(p=>String(p.num)).sort()]).sort(([a],[b])=>a.localeCompare(b));
+    if(!isDeepStrictEqual(identities(pins),identities(original))||
+      !isDeepStrictEqual(new Set(pins.flatMap(c=>c.pins.map(p=>String(p.num)))),new Set(Object.keys(units.local[ref])))||
+      !prediction.nets[ref]||Object.keys(more).some(n=>Object.hasOwn(prediction.nets[ref],n)))throw Error('Candidate split symbol changed: '+ref);
+    Object.assign(prediction.nets[ref],more);
+  }
   for(const [ref,pins] of Object.entries(remoteNets)){
     if(Object.hasOwn(prediction.nets,ref)&&JSON.stringify(prediction.nets[ref])!==JSON.stringify(pins))
       throw Error(`Off-sheet prediction changed: ${ref}`);
@@ -488,7 +567,7 @@ export async function runCandidatePreflight({ candidateSource, baselineSource, p
 	const report = judgeBoardTokens(model, { ...effectiveTokenEvidence, nets:prediction.nets, drc:baselineDrc,
 		moduleRegions,cellRegions,requirePageEvidence:true,requireConnectorSemanticEvidence:true,requireConnectorTopologyEvidence:true,requireFunctionalEvidence:true,requireLiveFootprintEvidence:true,requireHighSpeedEvidence:true,requirePassiveEvidence:true });
   const predicted = {...report,drc:baselineDrc,shots:[],regionEvidence:{moduleRegions,cellRegions},
-    predictionEvidence:{connectivityMode:connectivity.mode,...(prediction.evidence||{}),offSheetRefs:Object.keys(remoteNets)},sourceCoverage:coverage,catalogBindings,
+    predictionEvidence:{connectivityMode:connectivity.mode,...(prediction.evidence||{}),offSheetRefs:Object.keys(remoteNets),offSheetUnitPins:units.remote},sourceCoverage:coverage,catalogBindings,
     nativeDrcStatus:'pending-post-write-verification'};
 	const gate = evaluateDeliveryGate(predicted,{before:gateBaselineReport,repair:true});
 	const nativeDrcTrial=authorizePendingNativeDrcRepair({gate,gateBaselineReport,plan});

@@ -110,3 +110,43 @@ test('only proven project device inheritance can resolve a null footprint',()=>{
  docs.get('f').pads=[];
  assert.equal(inheritedFootprint(docs,attrs,c,p),undefined);
 });
+
+test('catalog guard rejects a different project containing a cloned page',async()=>{
+  const {seedGuard}=await import('./seed_devices.mjs');
+  assert.throws(()=>seedGuard('page',''),/project/);
+  const run=new (async()=>{}).constructor('eda',seedGuard('page','destination')+'return true;');
+  const check=parentProjectUuid=>run({dmt_SelectControl:{getCurrentDocumentInfo:async()=>({uuid:'page',documentType:1,parentProjectUuid})}});
+  await assert.rejects(check('original'),/document changed/);
+  assert.equal(await check('destination'),true);
+});
+
+test('mirroring a schematic seed requires an explicit boolean',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mirror-'));
+ try{
+  const part={key:'A1',deviceUuid:'a',libraryUuid:'b',mpn:'A',supplierId:'1',x:0,y:0,rotation:0,mirror:'false'};
+  const file=path.join(dir,'manifest.json');
+  fs.writeFileSync(file,JSON.stringify({documentUuid:'test-document',parts:[part]}));
+  await assert.rejects(seedDevices(file,'test-document',dir),/Invalid seed mirror/);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+import {withoutComponentRoots} from './seed_devices.mjs';
+test('only measured pin marks belong to a replaced component',()=>{
+ const input=['a-e1','a-e2','b-e1'].map((parentId,i)=>JSON.stringify({type:'ATTR',id:String(i)})+'||'+JSON.stringify({parentId,key:'NO_CONNECT'})+'|').join('\n');
+ const result=withoutComponentRoots(input,new Set(['a']),{'a-e1':'a','b-e1':'b'});
+ assert.doesNotMatch(result,/a-e1/);assert.match(result,/a-e2/);assert.match(result,/b-e1/);
+});
+
+import {currentLibraryRecords} from './seed_library.mjs';
+import {verifySeedContext} from './seed_devices.mjs';
+test('project library drops deleted pads and preserves current copper',()=>{
+ const entries=['{"type":"PAD","id":"a"}||{"num":"1"}|','{"type":"PAD","id":"a"}|||','{"type":"PAD","id":"b"}||{"num":"2"}|'];
+ assert.deepEqual(currentLibraryRecords(entries.join('\n')).map(r=>r.atom.num),['2']);
+});
+test('native branch splits must preserve exact group, style and multiplicity',()=>{
+ const line=(id,x,y,g='g')=>JSON.stringify({type:'LINE',id})+'||'+JSON.stringify({lineGroup:g,startX:x,endX:y,startY:2,endY:2})+'|';
+ const doc='{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"x"}|\n';
+ const verify=t=>verifySeedContext(doc+line('a',0,10),doc+line('a',0,5)+'\n'+t,'x').pass;
+ assert.ok(verify(line('b',10,5)));
+ assert.ok(!verify(line('b',4,10)));assert.ok(!verify(line('b',6,10)));assert.ok(!verify(line('b',5,10,'other')));
+});

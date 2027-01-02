@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,existsSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {exportPcbRoute} from './pcb_route_export.mjs';
+import {exportPcbRoute,exportPcbManufacturing,physicalStackEvidence} from './pcb_route_export.mjs';
 
 function fixture(t){
  const outDir=mkdtempSync(path.join(tmpdir(),'pcb-route-export-'));t.after(()=>rmSync(outDir,{recursive:true,force:true}));
@@ -17,7 +17,7 @@ function fixture(t){
  const eda={dmt_SelectControl:{getCurrentDocumentInfo:async()=>state.document},sys_FileManager:{getDocumentSource:async()=>state.source},
  pcb_ManufactureData:{getDsnFile:async()=>{state.exportCalls++;return {name:'routing.dsn',text:async()=>state.text};}},sys_Environment:{getEditorCurrentVersion:()=> 'installed'}};
  const execute=async code=>{assert.doesNotMatch(code,/setDocumentSource|\.save\(|autoRouting\(|closeDocument|openDocument/);return {result:await new Function('eda','return (async()=>{'+code+'})()')(eda)};};
- return {outDir,pcbUuid:'board',execute,list:async()=>({windows:[{windowId:'new'}]}),state};
+ return {eda,outDir,pcbUuid:'board',execute,list:async()=>({windows:[{windowId:'new'}]}),state};
 }
 test('native DSN export is source-bound, read-only and never claims routed acceptance',async t=>{
  const f=fixture(t),r=await exportPcbRoute(f);
@@ -34,4 +34,77 @@ test('native DSN export rejects wrong document, empty native data and drift duri
   await assert.rejects(()=>exportPcbRoute(f),/identity mismatch|malformed|changed during/);
   assert.equal(existsSync(path.join(f.outDir,'routing.dsn')),false);
  }
+});
+test('native manufacturing exports preserve bytes, never claim CAM acceptance and reject overwrites',async t=>{
+ const f=fixture(t);
+ const data=Buffer.from('Ref,X,Y\r\nD1,10,20\r\n');
+ f.eda.pcb_ManufactureData.getPickAndPlaceFile=async()=>new Blob([data]);
+ const r=await exportPcbManufacturing(f,'placement');
+ assert.equal(r.sourceUnchanged,true);assert.equal(r.manufacturingAccepted,false);
+ assert.equal(r.bytes,data.length);assert.equal(r.contentsVerified,false);
+ await assert.rejects(exportPcbManufacturing(f,'placement'),/EEXIST/);
+});
+test('native Gerber export refuses incomplete archives and source drift',async t=>{
+ const f=fixture(t);
+ f.eda.pcb_ManufactureData.getGerberFile=async()=>new Blob(['PK\x03\x04bad']);
+ await assert.rejects(exportPcbManufacturing(f,'gerber'),/Malformed Gerber/);
+ const execute=f.execute;
+ f.execute=async code=>{
+  const r=await execute(code);
+  if(code.includes('getGerberFile'))r.result.after+='|\n{"type":"NET","id":"delta"}||{"name":"x"}';
+  return r;
+ };
+ await assert.rejects(exportPcbManufacturing(f,'gerber'),/changed during/);
+ assert.equal(existsSync(path.join(f.outDir,'fabrication.zip')),false);
+});
+test('placement export recognizes the editor UTF-16 tabular format without transcoding',async t=>{
+ const f=fixture(t),data=Buffer.from('\ufeffRef\tX\tY\nD1\t10\t20\n','utf16le');
+ f.eda.pcb_ManufactureData.getPickAndPlaceFile=async()=>new Blob([data]);
+ const result=await exportPcbManufacturing(f,'placement');
+ assert.ok(result.file.endsWith('.tsv'));
+ assert.deepEqual((await import('node:fs')).readFileSync(result.file),data);
+});
+
+function stackSource(options={}){
+ const lines=[];
+ function add(type,id,atom){
+  lines.push(JSON.stringify({type,id:JSON.stringify([type,id])})+'||'+JSON.stringify(atom));
+ }
+ for(const [id,layerType,zIndex,mm] of [[2,'BOTTOM',3,.07],[1,'TOP',1,.07],[361,'SUBSTRATE',2,1.46]]){
+  add('LAYER',id,{layerId:id,layerType,use:id!==361});
+  if(options.missing===id)continue;
+  const props={material:id===361?'dielectric':options.material??'Outer layer thickness 2oz',
+   thickness:mm/.0254,zIndex:options.same?1:zIndex};
+  add('LAYER_PHYS',id,props);
+  if(options.twice===id)add('LAYER_PHYS',id,props);
+ }
+ return lines.join('|\n');
+}
+test('CAM evidence reports conflicting ounce labels without modifying the numeric stack',()=>{
+ const stack=physicalStackEvidence(stackSource({material:'Outer layer thickness 1 oz'}));
+ assert.deepEqual(stack.layers.map(r=>r.id),[1,361,2]);
+ assert.equal(stack.totalMm,1.6);
+ assert.equal(stack.requiresFabricatorConfirmation,true);
+ assert.deepEqual(stack.findings.map(r=>[r.id,r.kind,r.thicknessUm,r.labelOz]).sort(),
+  [[1,'copper-weight-conflict',70,1],[2,'copper-weight-conflict',70,1]]);
+ assert.deepEqual(physicalStackEvidence(stackSource()).findings,[]);
+});
+test('missing or ambiguous physical rows never produce a confident total',()=>{
+ assert.throws(()=>physicalStackEvidence(stackSource({twice:1})),/Duplicate/);
+ for(const opts of [{missing:361},{missing:2},{same:true}]){
+  const result=physicalStackEvidence(stackSource(opts));
+  assert.equal(result.totalMm,null);assert.ok(result.findings.length);
+ }
+});
+
+import {exportFolderGerber} from './pcb_route_export.mjs';
+test('folder CAM read binds the session and checks native PCB source on both sides of export',async t=>{
+ const f=fixture(t),document=f.state.document;
+ const opts={document,session:'private',outDir:f.outDir,read:async s=>(await f.execute(s)).result};
+ const buf=Buffer.concat([Buffer.from('504b0304504b0506','hex'),Buffer.alloc(18)]);buf.writeUInt16LE(1,14);
+ f.eda.pcb_ManufactureData.getGerberFile=async()=>new Blob([buf]);
+ for(const edit of [r=>r.document={...document,tabId:'else'},r=>r.after+='|\n{"type":"NET","id":"delta"}||{"name":"other"}']){
+  await assert.rejects(exportFolderGerber({...opts,read:async s=>{const r=await opts.read(s);edit(r);return r;}}),/changed/);
+ }
+ const proof=await exportFolderGerber(opts);assert.equal(proof.session,'private');assert.equal(proof.manufacturingAccepted,false);
 });

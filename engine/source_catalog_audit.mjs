@@ -3,7 +3,8 @@ import {readRecords} from './source_transaction.mjs';
 
 const BINDING_KEYS=Object.freeze(['Symbol','Device','Footprint','Supplier','Supplier Part','Manufacturer','Manufacturer Part',
   'LCSC Part Name','Supplier Footprint','JLCPCB Part Class','Datasheet','Value','Name','Tolerance','Voltage Rating',
-  'Temperature Coefficient','Add into BOM','Convert to PCB']);
+  'Temperature Coefficient','Type','Operating Temperature','Frequency Stability','Normal temperature Frequency Tolerance',
+  'Load Capacitance','Equivalent Series Resistance(ESR)','Add into BOM','Convert to PCB']);
 
 function sourceComponents(source){
   if(typeof source!=='string'||!source.trim())return[];
@@ -14,12 +15,25 @@ function sourceComponents(source){
 }
 
 const parts=source=>sourceComponents(source).filter(p=>p.designator);
+const RATINGS=new Set(['Tolerance','Voltage Rating','Temperature Coefficient','Operating Temperature','Frequency Stability',
+  'Normal temperature Frequency Tolerance','Load Capacitance','Equivalent Series Resistance(ESR)']);
 
 function sameBinding(a,b){return a.partId===b.partId&&BINDING_KEYS.every(k=>(a.attrs.get(k)??null)===(b.attrs.get(k)??null));}
 
 function repairFor(table,designator){
   if(table instanceof Map)return table.get(designator);
   return table?.[designator];
+}
+
+// Project-local library IDs may differ from both public entries. Compare
+// supplier records to each other for a claimed same-package substitution.
+export function checkCatalogPackage(original,replacement){
+  const fields=['footprintUuid','model3DUuid'];
+  const differences=fields.filter(k=>!original?.[k]||original[k]!==replacement?.[k])
+    .map(key=>({key,before:original?.[key]??null,current:replacement?.[key]??null}));
+  if(differences.length)throw Error('CATALOG_PACKAGE_NOT_IDENTICAL: '+JSON.stringify({
+    before:original?.otherProperty?.['Supplier Part'],current:replacement?.otherProperty?.['Supplier Part'],differences,
+  }));
 }
 
 function verifiedRepair(changes,repair){
@@ -40,8 +54,14 @@ export function auditSourceCatalogBindings(beforeSource,candidateSource,{binding
     const prior=priorById.get(placed.id);
     if(prior){
       const changes=bindingChanges(prior,placed);
-      const repair=repairFor(bindingRepairs,placed.designator),repaired=changes.length>0&&verifiedRepair(changes,repair);
-      if(changes.length&&!repaired)findings.push({kind:'existing-catalog-binding-changed',designator:placed.designator,id:placed.id,changes});
+      // A reload can resolve deleted instance fields from the retained device
+      // template. A supplier change must override an obsolete rating explicitly.
+      const retained=prior.attrs.get('Device')&&prior.attrs.get('Device')===placed.attrs.get('Device');
+      const missing=retained&&changes.some(c=>c.key==='Supplier Part')
+        ?changes.filter(c=>RATINGS.has(c.key)&&String(c.before??'').trim()&&!String(c.current??'').trim()):[];
+      const repair=repairFor(bindingRepairs,placed.designator),repaired=changes.length>0&&!missing.length&&verifiedRepair(changes,repair);
+      if(missing.length)findings.push({kind:'catalog-rating-inheritance-risk',designator:placed.designator,id:placed.id,changes:missing});
+      else if(changes.length&&!repaired)findings.push({kind:'existing-catalog-binding-changed',designator:placed.designator,id:placed.id,changes});
       rows.push({designator:placed.designator,id:placed.id,disposition:repaired?'verified-binding-repair':'existing',conform:changes.length===0||repaired,repair:repaired?repair:null});
       continue;
     }

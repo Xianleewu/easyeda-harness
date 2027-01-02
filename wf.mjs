@@ -12,6 +12,7 @@
 //   node wf.mjs quick <t.mjs>      ≤25件板 lint→compile→单次提交→单次最终截图
 //   node wf.mjs fix --category flag-orientation  参数化功能单元修复+最终审计+计时
 //   node wf.mjs catalog <C编号...> 只读解析立创商城器件到官方库身份
+//   node wf.mjs catalog --keyword <关键词> [--page N] 按页查询，每页最多 25 件
 //   node wf.mjs runbook            打印 SOP
 import {startTracking,trackBrief,trackDocument,trackRules,trackOutcome,trackFailure,timed} from './engine/efficiency.mjs';
 import { execFileSync } from 'node:child_process';
@@ -122,11 +123,12 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 13. \`node wf.mjs readback saved-candidate.txt\` —— 保存后连接切换的恢复路径：要求唯一同工程/文档/精确源码，关闭重开并复读，不重复写源或保存；随后 lint 核验当前门禁。
 14. \`node wf.mjs fix --category local-names|support-partition\` —— 本地两信号支撑桥完整命名走廊，或有明确上下服务关系的核心/支撑子区分隔；所有候选仍经完整离线编译和单次持久化。
 15. \`node wf.mjs fix --category inline-names|clamp-escape|parallel-annotations|bank-supply|resonator-compact\` —— 去除本地网名专用冒头支线，必要时整体拓宽偏置列；把已证明的续流支路移出服务芯片引脚线区域；统一同一实体母线的并联电容标注和实测文字走廊；把多转向的旁路供电旗标接入已有上方支路；缩短独占主控回流短桩释放晶振走廊，并保持服务端不动、整体收紧信号/壳体地/标注。auto 同样调度，真实 NET 属性保留；不支持的角色/共享支路写前拒绝。
-16. PCB: \`wf inspect\` 只读列出工程/文档/已安装原生布线能力；\`wf check --pcb UUID\` 取完整源码、封装、焊盘、丝印和原生 DRC，读取 pcb-context.json。
+16. PCB: 先用 \`wf inspect --pcb-last-drc UUID\` 读取客户端上次检查，避免新检查覆盖报错。\`wf inspect\` 只读列出工程/文档/已安装原生布线能力；\`wf check --pcb UUID\` 取完整源码、封装、焊盘、丝印和原生 DRC，读取 pcb-context.json。
 17. PCB: \`wf pcb-compile plan.json\` 离线编译参数化功能单元；\`wf watch plan.json --pcb\` 后台刷新红/绿候选及对象队列。候选全绿后 \`wf check --pcb UUID --plan plan.json\` → 读上下文 → \`wf commit plan.json --pcb\`，回执失效或候选红即零写入；保存重开后要求源码、几何和网络精确复读。
 18. PCB: \`wf audit --pcb UUID --policy policy.json\` 确定性收敛后捕获完整新画布矩阵；检查每张图后 \`wf review review.json --pcb UUID --policy policy.json\` 绑定源码/规则/实现/图片。布局阶段仍保留未布线项，只有 routed 阶段且原生 DRC 零发现才允许整板验收。
 19. PCB 保存回复丢失: \`wf readback candidate.txt --pcb UUID --plan plan.json\` 只读重开并验证精确候选、几何和策略；禁止重复写源或保存，未知源变化禁止覆盖回滚。
 20. PCB 原生布线交接: \`wf pcb-export --pcb UUID\` 只读导出 DSN 并核对板框包络、全焊盘实测位置和逐焊盘网络；完整性通过仍不代表电流/布线规则已核定或整板已交付。
+21. PCB 工艺复核使用 \`wf pcb-export --pcb UUID --gerber\` 或 \`--placement\`。只读导出至空闲的私有文件路径，绑定当前 PCB 源。生产前另核铜层、孔位、阻焊、钢网和坐标方向。
 布局语法基线: 同侧单列标签坐短桩上方、文字朝电路;电源密集列=支线+轨名,轨源端用旗标。`;
 
 const commandStarted=performance.now();
@@ -195,7 +197,13 @@ async function main() {
   }else if(cmd==='folder-readback'&&args[2]==='--pcb'){
     prepareArtifacts();
     const {readFolderPcb}=await import('./engine/folder_readback.mjs');
-    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,args[3]==='--netlist-only')));
+    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,args[3]==='--netlist-only',args[3]==='--ratlines-only',args[3]==='--gerber')));
+  }else if(cmd==='api'&&args[0]==='--reopen-current-pcb'&&args.length===1){
+    const {reopenCheckpoint}=await import('./engine/pcb_checkpoint.mjs');
+    console.log(JSON.stringify(await reopenCheckpoint(outDir,process.env)));
+  }else if(cmd==='api'&&args[0]==='--save-current-pcb'&&args.length===1){
+    const {saveCheckpoint}=await import('./engine/pcb_checkpoint.mjs');
+    console.log(JSON.stringify(await saveCheckpoint(outDir,process.env,runCode)));
   }else if(cmd==='open-folder'||cmd==='folder-readback'){
     const {folderCommand}=await import('./engine/folder_readback.mjs');
     if(cmd==='folder-readback')prepareArtifacts();
@@ -205,9 +213,12 @@ async function main() {
     const watcher=await startPreviewWatch({repo,artifactDir:outDir,transformPath:args[0],domain:'pcb',port:4174});
     console.log('PCB candidate preview: '+watcher.url);
   }else if(cmd==='pcb-export'){
-    const {exportPcbRoute}=await import('./engine/pcb_route_export.mjs');
+    const {exportPcbRoute,exportPcbManufacturing}=await import('./engine/pcb_route_export.mjs');
     if(!args.includes('--pcb'))throw Error('PCB export requires --pcb UUID');
-    console.log(JSON.stringify(await exportPcbRoute({outDir,pcbUuid:args[args.indexOf('--pcb')+1]}),null,2));
+    const options={outDir,pcbUuid:args[args.indexOf('--pcb')+1]};
+    const modes=args.filter(a=>['--gerber','--placement'].includes(a));
+    if(modes.length>1)throw Error('Select a single native PCB export format');
+    console.log(JSON.stringify(modes.length?await exportPcbManufacturing(options,modes[0].slice(2)):await exportPcbRoute(options),null,2));
   }else if(cmd==='readback'&&args.includes('--pcb')){
     const {recoverPcbLayout}=await import('./engine/pcb_layout_transaction.mjs');
     if(!args.includes('--plan'))throw Error('PCB readback requires the recorded candidate and --plan');
@@ -217,7 +228,8 @@ async function main() {
     console.log(JSON.stringify({document:result.document,persisted:result.persisted,deviationCount:result.report.deviationCount,recovery:result.recovery},null,2));
   }else if(cmd==='commit'&&args.includes('--pcb')){
     const {commitPcbLayout}=await import('./engine/pcb_layout_transaction.mjs');
-    const result=await commitPcbLayout({repo,outDir,planPath:path.resolve(args[0])});
+    const result=await commitPcbLayout({repo,outDir,planPath:path.resolve(args[0]),restoreLocked:args.includes('--restore-locked')?args[args.indexOf('--restore-locked')+1]:null});
+    if(result.restored){console.log(JSON.stringify(result));}else
     console.log(JSON.stringify({document:result.document,persisted:result.persisted,baselineDeviation:result.baselineDeviation,deviationCount:result.report.deviationCount,nativeDrc:result.report.results.find(r=>r.id==='PCB-NATIVE-DRC').detail,artifacts:result.artifacts},null,2));
   }else if(cmd==='pcb-compile'){
     const {compilePcbLayout}=await import('./engine/pcb_layout_compile.mjs');
@@ -253,13 +265,17 @@ async function main() {
     console.log(JSON.stringify({target,bytes:archive.length}));
   }else if(cmd==='archive'){
     prepareArtifacts();
-    const doc=await activate();
+    const fromPcb=args.includes('--pcb');
+    const doc=fromPcb?(await runCode('return await eda.dmt_SelectControl.getCurrentDocumentInfo();')).result:await activate();
+    if(fromPcb&&(!workflowWindowId||!process.env.EASYEDA_DOCUMENT_UUID||doc?.documentType!==3||
+        doc.uuid!==process.env.EASYEDA_DOCUMENT_UUID||doc.parentProjectUuid!==process.env.EASYEDA_PROJECT_UUID))
+      throw Error('Pin the active project, PCB and window for archive');
     if(!args[0]||args[0]!==doc.parentProjectUuid)throw Error('wf archive requires the active project UUID');
     const {result}=await runCode(`
       const current=()=>eda.dmt_SelectControl.getCurrentDocumentInfo();
       const before=await current();
       if(before?.parentProjectUuid!==${JSON.stringify(doc.parentProjectUuid)}||before.uuid!==${JSON.stringify(doc.uuid)})throw Error('Archive window changed');
-      const f=await eda.sys_FileManager.getProjectFile(undefined,undefined,'epro2');
+      const f=await ${fromPcb?"eda.sys_FileManager.getProjectFileByProjectUuid(before.parentProjectUuid,undefined,undefined,'epro2')":"eda.sys_FileManager.getProjectFile(undefined,undefined,'epro2')"};
       if(!f)throw Error('Project archive unavailable');
       const a=new Uint8Array(await f.arrayBuffer()); let s='';
       for(let i=0;i<a.length;i+=32768)s+=String.fromCharCode(...a.subarray(i,i+32768));
@@ -271,9 +287,100 @@ async function main() {
     const target=path.join(outDir,'project.epro2');
     writeFileSync(target,archive,{flag:'wx',mode:0o600});
     console.log(JSON.stringify({project:doc.parentProjectUuid,target,bytes:archive.length}));
+  }else if(cmd==='api'&&['--activate-page','--activate-board'].includes(args[0])){
+    const uuid=process.env.EASYEDA_DOCUMENT_UUID,project=process.env.EASYEDA_PROJECT_UUID;
+    if(!workflowWindowId||!uuid||!project||args[1]!==uuid)throw Error('Pin window, project and schematic page');
+    const {restoreDocument}=await import('./engine/document_restore.mjs');
+    const target={uuid,parentProjectUuid:project,documentType:args[0]==='--activate-page'?1:3};
+    const {result}=await runCode(`const target=${JSON.stringify(target)};
+      const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+      const project=await eda.dmt_Project.getCurrentProjectInfo();
+      const boards=await eda.dmt_Board.getAllBoardsInfo();
+      if(doc?.parentProjectUuid!==target.parentProjectUuid||project?.uuid!==target.parentProjectUuid||
+        !eda.sys_Environment.isOnlineMode()||
+        boards.filter(b=>target.documentType===1?
+          b.pcb?.uuid===doc.uuid&&doc.documentType===3&&b.schematic?.page?.some(p=>p.uuid===target.uuid):
+          b.pcb?.uuid===target.uuid&&doc.documentType===1&&b.schematic?.page?.some(p=>p.uuid===doc.uuid)).length!==1)
+        throw Error('Expected a unique paired schematic and PCB in the active online project');
+      return await (${restoreDocument.toString()})(eda,target);`,{writeContext:'api-transaction',timeoutMs:18000});
+    if(result?.uuid!==uuid||result.parentProjectUuid!==project||result.documentType!==target.documentType)throw Error('Board navigation failed');
+    console.log(JSON.stringify(result));
+  }else if(cmd==='api'&&args[0]==='--activate-pcb'){
+    const {callGateway}=await import('./engine/bridge_client.mjs');
+    const uuid=process.env.EASYEDA_DOCUMENT_UUID,project=process.env.EASYEDA_PROJECT_UUID;
+    if(!workflowWindowId||!uuid||!project||args[1]!==uuid)throw Error('Pin window, project and PCB');
+    const state=await callGateway('eda_project',{action:'get_status',window:workflowWindowId});
+    const tabs=state.documents?.filter(d=>d.type==='pcb'&&d.uuid===uuid);
+    if(!state.ok||state.project?.uuid!==project||!tabs||tabs.length>1)throw Error('Ambiguous project or PCB tabs');
+    const {focusProjectPcb,restoreDocument}=await import('./engine/document_restore.mjs');
+    const target={uuid,parentProjectUuid:project,documentType:3};
+    const {result}=await runCode(`return await (${focusProjectPcb.toString()})(eda,${JSON.stringify(target)},${restoreDocument.toString()});`,
+      {writeContext:'api-transaction',timeoutMs:18000});
+    if(result?.uuid!==uuid||result.parentProjectUuid!==project||result.documentType!==3)throw Error('Activation failed');
+    console.log(JSON.stringify(result));
+  }else if(cmd==='inspect'&&args[0]==='--footprint-sources'){
+    const project=process.env.EASYEDA_PROJECT_UUID,ids=args.slice(2);
+    if(!project||!['personal','project'].includes(args[1])||!ids.length||ids.length>16||ids.some(id=>!/^[a-f0-9]{16,32}$/.test(id)))throw Error('Pin project and specify library and footprint IDs');
+    const {result}=await runCode(`
+     const project=${JSON.stringify(project)};
+     const check=async()=>{if(!eda.sys_Environment.isOnlineMode()||(await eda.dmt_SelectControl.getCurrentDocumentInfo())?.parentProjectUuid!==project)throw Error('Wrong online project');};
+     await check();
+     const lib=${args[1]==='personal'?'await eda.lib_LibrariesList.getPersonalLibraryUuid()':"'project'"};
+     if(!lib)throw Error('Missing library');
+     const items=[];
+     for(const id of ${JSON.stringify(ids)}){
+       const info=await eda.lib_Footprint.get(id,lib);
+       const source=await eda.lib_Footprint.getDocumentSource(id,lib);
+       if(!source||info?.uuid!==id)throw Error('Missing footprint '+id);
+       items.push({uuid:id,name:info.name,lib,source});
+     }
+     await check();return JSON.stringify(items);`,{timeoutMs:30000});
+    console.log(JSON.stringify(JSON.parse(result)));
+  }else if(cmd==='inspect'&&args[0]==='--footprints'){
+    const project=process.env.EASYEDA_PROJECT_UUID,terms=args.slice(1);
+    if(!project||!terms.length||terms.length>12||terms.some(t=>!t.trim()||t.length>72))throw Error('Pin project and provide 1–12 footprint terms');
+    const {result}=await runCode(`
+     const check=async()=>{if(!eda.sys_Environment.isOnlineMode()||(await eda.dmt_SelectControl.getCurrentDocumentInfo())?.parentProjectUuid!==${JSON.stringify(project)})throw Error('Wrong online project');};
+     await check();
+     const lib=await eda.lib_LibrariesList.getPersonalLibraryUuid();
+     if(!lib)throw Error('Missing personal library');
+     const items=[];
+     for(const term of ${JSON.stringify(terms)}){
+      const rows=await eda.lib_Footprint.search(term,lib,undefined,40,1);
+      for(const r of rows||[]){
+       if(r.libraryUuid!==lib||items.some(x=>x.uuid===r.uuid))continue;
+       items.push({libraryUuid:lib,name:r.name,uuid:r.uuid});
+      }
+     }
+     await check();return items;`,{timeoutMs:30000});
+    console.log(JSON.stringify(result));
+  }else if(cmd==='inspect'&&args[0]==='--pages'){
+    const {result}=await runCode(`
+      const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+      const schematics=await eda.dmt_Schematic.getAllSchematicsInfo();
+      const pages=await eda.dmt_Schematic.getAllSchematicPagesInfo();
+      const current=await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+      return {doc,online:eda.sys_Environment.isOnlineMode(),schematics,pages,current};`);
+    console.log(JSON.stringify(result));
+  }else if(cmd==='inspect'&&args[0]==='--tabs'){
+    const {callGateway}=await import('./engine/bridge_client.mjs');
+    if(!workflowWindowId)throw Error('Pin the Gateway window for tab inspection');
+    const state=await callGateway('eda_project',{action:'get_status',window:workflowWindowId});
+    if(!state?.ok||!Array.isArray(state.documents))throw Error('Missing Gateway tab list');
+    const keys=['uuid','type','tabId','active','dirty','modified','unsaved','saved','isModified','isDirty','isSaved'];
+    console.log(JSON.stringify({project:state.project?.uuid,name:state.project?.name,
+      fields:[...new Set(state.documents.flatMap(d=>Object.keys(d)))],
+      documents:state.documents.map(d=>Object.fromEntries(keys.filter(k=>k in d).map(k=>[k,d[k]])))}));
   }else if(cmd==='inspect'&&args[0]==='--teams'){
     const {result}=await runCode('return await eda.dmt_Team.getAllTeamsInfo();');
     console.log(JSON.stringify(result));
+  }else if(cmd==='inspect'&&args[0]==='--pcb-last-drc'){
+    const {lastPcbDrc,detailedPcbFindings}=await import('./engine/editor_checks.mjs');
+    const project=process.env.EASYEDA_PROJECT_UUID;
+    if(!args[1]||!project)throw Error('Bind PCB and project before DRC inspection');
+    const {result}=await runCode(`return await (${lastPcbDrc.toString()})(eda,${JSON.stringify(args[1])},${JSON.stringify(project)});`);
+    console.log(JSON.stringify(result,null,2));
+    if(detailedPcbFindings(result.result).length)process.exitCode=1;
   }else if(cmd==='inspect'&&args[0]==='--pcb-netlist'){
     prepareArtifacts();
     const {validateBoardNetlist}=await import('./engine/folder_readback.mjs');
@@ -289,30 +396,77 @@ async function main() {
     const target=path.join(outDir,'pcb-netlist.json');
     writeFileSync(target,JSON.stringify(data),{flag:'wx',mode:0o600});
     console.log(JSON.stringify({target,parts:Object.keys(data.netlist.components).length}));
-  }else if(cmd==='inspect'&&args[0]==='--cloud-pcb'){
-    prepareArtifacts();
+  }else if((cmd==='inspect'&&['--cloud-pcb','--pcb-saved-state'].includes(args[0]))||
+           (cmd==='api'&&['--open-pcb','--open-schematic'].includes(args[0]))){
+    const switching=cmd==='api',transient=switching||args[0]==='--pcb-saved-state';
+    if(!transient)prepareArtifacts();
     const {readCloudPcb}=await import('./engine/pcb_cloud_check.mjs');
     const {verifyPcbReadback}=await import('./engine/pcb_layout_transaction.mjs');
-    const doc=JSON.parse(readFileSync(path.join(outDir,'pcb-context.json'),'utf8')).document;
+    const doc=transient?(await runCode('return await eda.dmt_SelectControl.getCurrentDocumentInfo();')).result:
+      JSON.parse(readFileSync(path.join(outDir,'pcb-context.json'),'utf8')).document;
+    if(transient&&(!doc||doc.documentType!==3||doc.parentProjectUuid!==(switching?args[2]:process.env.EASYEDA_PROJECT_UUID)))
+      throw Error('Pin active PCB and project for transient comparison');
     if(!args[1]||args[1]!==doc.uuid)throw Error('Cloud readback requires the active PCB UUID');
     const {result}=await runCode(`return await (${readCloudPcb.toString()})(eda,${JSON.stringify(doc.parentProjectUuid)},${JSON.stringify(doc.uuid)});`);
     const keep=r=>["COMPONENT","ATTR","PAD_NET","PAD","REGION","POLY","LINE","ARC","VIA","POUR","POURED","FILL","LAYER_PHYS","LAYER","RULE_SELECTOR","NET","STRING"].includes(r.type);const reduce=s=>s.split("\n").flatMap(l=>{const i=l.indexOf("||");if(i<0||!l.slice(i+2))return [];const h=JSON.parse(l.slice(0,i));if(!keep(h))return [];delete h.firstTicket;return [JSON.stringify(h)+l.slice(i)];}).join("\n");
     const {activeCloudCopper}=await import('./engine/pcb_cloud_check.mjs');
     const cloud=activeCloudCopper(reduce(result));
     const {detachedChildren}=await import('./engine/pcb_cloud_check.mjs');
-    const live=reduce(readFileSync(path.join(outDir,'pcb-snapshot.source.txt'),'utf8'));
+    const source=transient?(await runCode('return await eda.sys_FileManager.getDocumentSource();')).result:
+      readFileSync(path.join(outDir,'pcb-snapshot.source.txt'),'utf8');
+    const live=reduce(source);
+    if(transient){
+      const after=(await runCode('return await eda.dmt_SelectControl.getCurrentDocumentInfo();')).result;
+      if(!live||after?.uuid!==doc.uuid||after.parentProjectUuid!==doc.parentProjectUuid)throw Error('Missing source or PCB changed');
+    }
     const {source:active,detached}=detachedChildren(live,cloud.source);
     const check=verifyPcbReadback(live,active);
-    writeFileSync(path.join(outDir,'cloud-pcb-detached.json'),JSON.stringify(detached));
+    if(!transient)writeFileSync(path.join(outDir,'cloud-pcb-detached.json'),JSON.stringify(detached));
     const {cloudSerializationOnly}=await import('./engine/pcb_signal_setup.mjs');
     const rawCount=check.deviations.length;
     const {equivalentPcbSource}=await import('./engine/pcb_layout_compile.mjs');
     const record=(head,atom)=>JSON.stringify(head)+'||'+JSON.stringify(atom);
     check.deviations=check.deviations.filter(d=>!cloudSerializationOnly(d)&&!(d.type==='POURED'&&d.expected&&d.actual&&equivalentPcbSource(record(d.expectedHead,d.expected),record(d.actualHead,d.actual))));check.pass=!check.deviations.length;
-    if(!check.pass)writeFileSync(path.join(outDir,'cloud-pcb-diff.json'),JSON.stringify(check.deviations));
+    if(!transient&&!check.pass)writeFileSync(path.join(outDir,'cloud-pcb-diff.json'),JSON.stringify(check.deviations));
+    if(switching){
+      const {callGateway}=await import('./engine/bridge_client.mjs');
+      const {assertPcbSwitch,restoreDocument}=await import('./engine/document_restore.mjs');
+      const target=JSON.parse(readFileSync(args[3],'utf8')).document;
+      if(!process.env.EASYEDA_WINDOW_ID||target?.uuid!==process.env.EASYEDA_DOCUMENT_UUID||
+         target?.parentProjectUuid!==process.env.EASYEDA_PROJECT_UUID)
+        throw Error('Pin window, destination document and project');
+      const state=await callGateway('eda_project',{action:'get_status',window:workflowWindowId});
+      let navigation=check;
+      if(!check.pass&&args[4]==='--reopened-checkpoint'&&args[5]){
+        const {verifyCheckpointNavigation}=await import('./engine/pcb_checkpoint.mjs');
+        navigation=await verifyCheckpointNavigation(args[5],source,doc,live,active,check.deviations);
+      }
+      assertPcbSwitch(state,doc,target,navigation,args[0]==='--open-schematic'?1:3);
+      const {stableSourceContent}=await import('./engine/source_transaction.mjs');
+      const opened=await runCode(`const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+        if(d?.uuid!==${JSON.stringify(doc.uuid)}||d.parentProjectUuid!==${JSON.stringify(doc.parentProjectUuid)}||
+          (${stableSourceContent.toString()})(await eda.sys_FileManager.getDocumentSource())!==${JSON.stringify(stableSourceContent(source))})return {changed:true};
+        try{return await (${restoreDocument.toString()})(eda,${JSON.stringify(target)},{attempts:40});}
+        catch(e){return {blocked:true,unsaved:/未保存|unsaved/i.test(String(e))};}`,
+        {writeContext:'api-transaction',timeoutMs:25000});
+      if(opened.result?.uuid!==target.uuid||opened.result?.parentProjectUuid!==target.parentProjectUuid||
+        opened.result?.documentType!==target.documentType)throw Error('Open document blocked: '+JSON.stringify(opened.result));
+      console.log(JSON.stringify({opened:opened.result,verifiedReopen:navigation.verifiedReopen,archiveOnly:navigation.archiveOnly}));
+    }
     const keys=d=>[d.type,...Object.keys({...d.actual,...d.expected}).filter(k=>JSON.stringify(d.actual?.[k])!==JSON.stringify(d.expected?.[k]))];
     console.log(JSON.stringify({document:doc.uuid,pass:check.pass,cloudFreePads:active.split("\n").filter(l=>l.startsWith('{"type":"PAD",')).length,cloudRegions:active.split("\n").filter(l=>l.startsWith('{"type":"REGION",')).length,serializationDifferences:rawCount-check.deviations.length,unboundFillCaches:cloud.unbound,detachedChildren:detached.length,rawDifferences:rawCount+detached.length,differences:check.deviations.length,fields:[...new Set(check.deviations.map(d=>keys(d).join(',')))].slice(0,8)}));
     if(!check.pass)process.exitCode=1;
+  }else if(cmd==='inspect'&&args[0]==='--pcb-profiles'){
+    const {result}=await runCode(`
+      const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+      if(!d?.uuid||d.documentType!==3||d.uuid!==${JSON.stringify(process.env.EASYEDA_DOCUMENT_UUID)}||
+          !d.parentProjectUuid||d.parentProjectUuid!==${JSON.stringify(process.env.EASYEDA_PROJECT_UUID)})throw Error('Expected the pinned PCB');
+      const rules=await eda.pcb_Drc.getCurrentRuleConfiguration();
+      const physical=await eda.pcb_Layer.getCurrentPhysicalStackingConfiguration();
+      if((await eda.dmt_SelectControl.getCurrentDocumentInfo())?.tabId!==d.tabId)throw Error('Active document changed');
+      return {document:d,rules:rules??null,physical:physical??null};
+    `,{timeoutMs:18000});
+    console.log(JSON.stringify(result));
   }else if(cmd==='inspect'&&args[0]==='--pcb'){
     const {result}=await runCode(`
       const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
@@ -499,20 +653,11 @@ async function main() {
     console.log(`写入凭据: ${receiptPath}`);
     trackOutcome(pass?(finalAudit?'accepted':'ok'):(cmd==='audit'&&deterministicPass&&live.visualMatrix?.pass?'review-pending':'blocked'));
     process.exitCode = pass ? 0 : 1;
-  } else if (cmd === 'catalog' && args[0]==='--mpn') {
-    const term=args[1];
-    if(args.length!==2||!/^[a-z0-9][a-z0-9._+/-]{1,79}$/i.test(term||''))throw Error('Expected one manufacturer part number');
-    await activate();
-    const {result}=await runCode(`return await eda.lib_Device.search(${JSON.stringify(term)},undefined,undefined,undefined,25,1);`,{timeoutMs:30000});
-    if(!Array.isArray(result))throw Error('Invalid device search response');
-    console.log(JSON.stringify(result,null,2));
   } else if (cmd === 'catalog') {
-    if (!args.length) throw new Error('用法: wf catalog <C编号...>');
-    const ids=args.map(id=>String(id).trim().toUpperCase());
-    if(ids.some(id=>!/^C\d+$/.test(id)))throw new Error('catalog 仅接受立创商城 C 编号');
-    await activate();
-    const result=await runCode(`const ids=${JSON.stringify(ids)};return await eda.lib_Device.getByLcscIds(ids,undefined,true);`,{timeoutMs:30000});
-    console.log(JSON.stringify(result.result,null,2));
+    const {catalogReadCode}=await import('./engine/catalog_term.mjs');
+    const {result}=await runCode(catalogReadCode(args,process.env),{timeoutMs:30000});
+    if(args[0]?.startsWith('--')&&!Array.isArray(result))throw Error('Invalid device search response');
+    console.log(JSON.stringify(result,null,2));
   } else if (cmd === 'render') {
     const modelPath = path.join(outDir, 'src_model.json');
     execFileSync(process.execPath, [path.join(repo, 'src2model.mjs'), path.join(outDir, 'last_commit_after.txt'), modelPath], { cwd: outDir, stdio: 'inherit' });
@@ -579,7 +724,7 @@ async function main() {
     const tokenEvidencePath=resolveTokenEvidencePath({explicitPath:process.env.EASYEDA_TOKEN_EVIDENCE,
       receiptPath,contextPath,documentUuid:doc.uuid});
     const {syncPcbFromSchematic}=await import('./engine/pcb_sync_transaction.mjs');
-    await syncPcbFromSchematic({pcbUuid,gateway:args.includes('--gateway'),native:args.includes('--native')||args.includes('--gateway'),outDir,windowId:workflowWindowId,repo,
+    await syncPcbFromSchematic({pcbUuid,netlistDrc:args.includes('--netlist-drc')?path.resolve(args[args.indexOf('--netlist-drc')+1]):null,gateway:args.includes('--gateway'),native:args.includes('--native')||args.includes('--gateway'),outDir,windowId:workflowWindowId,repo,
       receiptPath,contextPath,tokenEvidencePath,
       footprintMapPath:(()=>{const i=args.indexOf('--footprint-map');return i>=0?args[i+1]:'';})()});
   } else if (cmd === 'fix') {

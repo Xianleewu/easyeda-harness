@@ -37,6 +37,22 @@ test('an unoutlined baseline receives exactly one deterministic source outline',
  assert.equal(a.report.deterministicPass,true);assert.equal(a.source,b.source);
  assert.equal(readRecords(a.source).filter(r=>r.head.type==='POLY').length,1);
 });
+test('fixed mechanical datum preserves the native curve and primitive type in grouped placement',()=>{
+ const f=fixture();
+ const path=['R',-100,100,400,200,0,50];
+ f.source=f.source.replace('39.3701]','50]').replace('"layerId":11','"layerId":11,"polyType":"BOARD_OUTLINE"');
+ f.snapshot.board.source=path;
+ f.snapshot.board.cornerRadiusMil=50;
+ f.snapshot.outlineCoverage={complete:true,sourceCount:1,supportedCount:1};
+ f.plan.policy.cornerRadiusMil=50;
+ f.plan.board={bbox:{...f.snapshot.board.bbox},preserveOutline:true};
+ f.plan.placementMethod='commandGroup';
+ const result=compilePcbLayout(f);
+ assert.deepEqual(result.snapshot.board.source,path);
+ assert.deepEqual(readRecords(result.source)[1].atom,readRecords(f.source)[1].atom);
+ f.plan.board.bbox.minX++;
+ assert.throws(()=>compilePcbLayout(f),/measured datum/);
+});
 test('mechanical datum constrains the outline without relaxing pad clearance',()=>{
  const f=fixture();
  f.plan.board={bbox:{minX:-40,minY:-50,maxX:120,maxY:60}};
@@ -124,6 +140,135 @@ test('routed label translation clears the measured drill without touching copper
  assert.throws(()=>compilePcbLayout(f),/drill geometry/);
 });
 
+test('full placement retires only enumerated obsolete routing and preserves pin bindings',async()=>{
+ const {pcbHash}=await import('./pcb_layout_compile.mjs');
+ const f=fixture();
+ f.source=f.source.replace('"valueVisible":true','"valueVisible":false,"fontFamily":"default","strokeWidth":3');
+ f.snapshot.designators[0].visible=false;
+ f.source+='\n{"type":"LINE","id":"obsolete"}||{"layerId":1}|';
+ f.snapshot.routeLines=[{id:'obsolete'}];
+ f.snapshot.drc.findings=[{errorType:'Safe Spacing',obj1:'obsolete',obj2:'pad1'}];
+ const manifest=f.plan.retireRouting={baseHash:pcbHash(canonicalPcbSource(f.source)),reason:'new footprint arrangement',objects:[{type:'LINE',id:'obsolete'}],reveal:['P1']};
+ const c=compilePcbLayout(f);
+ assert.ok(c.report.deterministicPass);
+ assert.equal(c.snapshot.routeLines.length,0);
+ assert.equal(c.snapshot.designators[0].visible,true);
+ assert.equal(c.report.projectedEdgeClearances[0].retired[0],'obsolete');
+ assert.equal(readRecords(c.source).filter(r=>r.head.type==='PAD_NET').length,2);
+ assert.throws(()=>compilePcbLayout({...f,source:f.source.replace('obsolete','changed')}),/stale/);
+ manifest.objects.push({type:'COMPONENT',id:'part0'});
+ assert.throws(()=>compilePcbLayout(f),/Unsafe/);
+});
+
+test('fixed placements keep measured silk on request and reject stale anchors',()=>{
+ const f=fixture();
+ const a=f.snapshot.designators[0];Object.assign(a,{x:-10,y:20});
+ f.plan.preserveFixedLabels=true;
+ f.plan.cells[0].placements[0].rotation=0;
+ f.plan.policy.preservedPositions={P1:{x:0,y:0,rotation:0,layer:1}};
+ assert.deepEqual(compilePcbLayout(f).snapshot.designators[0],a);
+ a.x++;
+ assert.throws(()=>compilePcbLayout(f),/Stale fixed label/);
+});
+test('a compact opposite-face cell preserves identity and reflects a rotated SMD with an assembly-only label',()=>{
+ const f=fixture(),op=f.plan.cells[0].placements;
+ f.source=f.source.replaceAll('"key":"Designator"','"layerId":3,"key":"Designator"');
+ f.plan.placementMethod='commandGroup';
+ op[0].annotationOffset=[-10,20];
+ op[1]={ref:'P2',offset:[80,0],rotation:90,layer:2};
+ Object.assign(f.plan.policy,{assemblyOnly:['P2'],bottomSideExceptions:['P2']});
+ const pad=f.snapshot.components[1].pads[0];
+ Object.assign(pad,{layer:1,y:3});
+ const r=compilePcbLayout(f);
+ assert.equal(r.report.deterministicPass,true,JSON.stringify(r.report));
+ assert.equal(r.snapshot.components[1].pads[0].x,83);
+ assert.deepEqual(r.snapshot.designators.map(a=>[a.visible,a.layer,a.x,a.y]),[[true,3,-10,20],[false,4,80,0]]);
+ op[1].annotationOffset=[1,2];assert.throws(()=>compilePcbLayout(f),/designator offset/);
+ delete op[1].annotationOffset;
+ pad.layer=12;assert.throws(()=>compilePcbLayout(f),/assembly face/);
+ op[1].offset=[0,NaN];assert.throws(()=>compilePcbLayout(f),/cell offset/);
+});
+import {assemblyAccess} from './pcb_placement_qc.mjs';
+test('assembly clearance catches same-face rework and opposite-face projections separately',()=>{
+ const s=fixture().snapshot,options=[{ref:'P1',clearanceMil:90,oppositeMil:20}];
+ assert.equal(assemblyAccess(s.components,options)[0].gap,80);
+ s.components[1].layer=2;
+ assert.deepEqual(assemblyAccess(s.components,options),[]);
+ s.components[1].bbox=s.components[0].bbox;
+ assert.equal(assemblyAccess(s.components,options)[0].other,'P2');
+ assert.equal(assemblyAccess([],options)[0].kind,'invalid-assembly-access');
+});
+test('rotated lower-side SMD can return to the upper face without changing its net',()=>{
+ const f=fixture(),[a,b]=f.snapshot.components;
+ const rows=readRecords(f.source);
+ for(const {head,atom}of rows){
+  if(head.id===b.id)Object.assign(atom,{layerId:2,angle:90});
+  if(atom.key==='Designator')atom.layerId=atom.parentId===b.id?4:3;
+ }
+ f.source=rows.map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)+'|').join('\n');
+ rows.push({head:{type:'ATTR',id:'hidden'},atom:{key:'Footprint',angle:90,layerId:4,parentId:b.id,x:null,y:null,value:'package'}});
+ f.source=rows.map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)+'|').join('\n');
+ Object.assign(b,{layer:2,rotation:90});Object.assign(b.pads[0],{x:103,layer:2});
+ f.plan.placementMethod='commandGroup';
+ f.plan.cells[0].placements=[{ref:a.ref,at:[0,0],annotationOffset:[-10,20]},{ref:b.ref,offset:[80,0],rotation:0,layer:1}];
+ f.plan.policy.assemblyOnly=[b.ref];
+ const result=compilePcbLayout(f),q=result.snapshot.components[1].pads[0];
+ assert.deepEqual([q.layer,q.x,q.y,q.net],[1,80,3,'signal']);
+ assert.equal(result.snapshot.designators[1].layer,3);
+ assert.equal(readRecords(result.source).find(r=>r.head.id===b.id).atom.layerId,1);
+ assert.equal(readRecords(result.source).find(r=>r.head.id==='hidden').atom.angle,0);
+});
+
+import {remountPassives} from './pcb_pose.mjs';
+test('a routed face change binds two selected nets and transforms the measured pads and hidden assembly label',()=>{
+ const {snapshot,source}=fixture(),c=snapshot.components[0];
+ c.pads=[-1,1].map((d,i)=>({id:'t'+i,x:d*4,y:d*2,number:String(i+1),layer:1,type:0,net:'n'+i,
+  bbox:{minX:d*4-1,maxX:d*4+1,minY:d*2-1,maxY:d*2+1}}));
+ snapshot.designators[0].visible=false;
+ const records=readRecords(source),label=records.find(r=>r.head.id===c.id+'text');
+ Object.assign(label.atom,{valueVisible:false,layerId:3});
+ const plan={policy:{assemblyOnly:[c.ref]},remounts:[{ref:c.ref,x:30,y:20,rotation:90,layer:2}]};
+ const selected=new Set(['n0','n1']);
+ const project=(p=plan,s=selected)=>remountPassives(structuredClone(records),snapshot,p,s);
+ assert.throws(()=>project(plan,new Set(['n0'])),/Unsupported routed/);
+ assert.throws(()=>project({...plan,policy:{...plan.policy,preservedPositions:{[c.ref]:{x:0,y:0}}}}),/Unsupported routed/);
+ assert.throws(()=>project({...plan,remounts:plan.remounts.concat(plan.remounts)}),/Unsupported routed/);
+ const result=project();
+ assert.deepEqual(result.snapshot.components[0].pads.map(p=>[p.net,p.x,p.y,p.layer]),[['n0',28,16,2],['n1',32,24,2]]);
+ assert.equal(result.snapshot.designators[0].layer,4);
+ assert.equal(result.moved[0].layer,2);
+ assert.equal(c.layer,1);
+});
+test('same-side four pad rotation preserves a shared return and requires all three nets',()=>{
+ const {snapshot,source}=fixture(),c=snapshot.components[0];
+ c.pads=['a','b','a','c'].map((net,i)=>({net,x:i,y:0,id:'term'+i,layer:1,type:0,number:String(i+1),bbox:{minX:i-.25,minY:-.25,maxX:i+.25,maxY:.25}}));
+ snapshot.designators[0].visible=false;
+ const records=readRecords(source),label=records.find(r=>r.head.id===c.id+'text');
+ Object.assign(label.atom,{valueVisible:false,layerId:3});
+ const project=(layer,scope)=>remountPassives(structuredClone(records),snapshot,
+  {policy:{assemblyOnly:[c.ref]},remounts:[{ref:c.ref,x:0,y:0,rotation:90,layer}]},new Set(scope));
+ assert.throws(()=>project(2,'abc'),/Unsupported routed/);
+ assert.throws(()=>project(1,'bc'),/Unsupported routed/);
+ assert.deepEqual(project(1,'abc').snapshot.components[0].pads.map(p=>[p.net,p.y]),[['a',0],['b',1],['a',2],['c',3]]);
+});
+
+test('a pinned assembly datum can translate only between measured and declared poses with full pad binding',()=>{
+ const {snapshot,source}=fixture(),c=snapshot.components[0];
+ c.pads=['a','b','a','c'].map((net,i)=>({net,x:i,y:0,id:'term'+i,layer:1,type:0,number:String(i+1),bbox:{minX:i-.25,minY:-.25,maxX:i+.25,maxY:.25}}));
+ snapshot.designators[0].visible=false;
+ const records=readRecords(source);
+ Object.assign(records.find(r=>r.head.id===c.id+'text').atom,{valueVisible:false,layerId:3});
+ const from={x:0,y:0,rotation:0,layer:1},to={...from,y:-10};
+ const plan={policy:{assemblyOnly:[c.ref],preservedPositions:{[c.ref]:to}},
+  routedDevices:{[c.ref]:{id:c.id,pads:c.pads}},remounts:[{ref:c.ref,from,...to}]};
+ const project=p=>remountPassives(structuredClone(records),snapshot,p,new Set('abc'));
+ assert.equal(project(plan).snapshot.components[0].pads[0].y,-10);
+ for(const change of [{from:undefined},{from:{...from,x:1}},{y:-9},{layer:2}]){
+  assert.throws(()=>project({...plan,remounts:[{...plan.remounts[0],...change}]}),/Unsupported routed/);
+ }
+ assert.throws(()=>project({...plan,routedDevices:{}}),/Unsupported routed/);
+});
+
 test('PCB CLI delta uses the complete gates and preserves both green and blocked exits',async t=>{
  const {mkdtempSync,writeFileSync,readFileSync,rmSync}=await import('node:fs');
  const {spawnSync}=await import('node:child_process');
@@ -150,4 +295,108 @@ test('PCB CLI delta uses the complete gates and preserves both green and blocked
   assert.equal(JSON.parse(readFileSync(view.fullReport,'utf8')).deviationCount,original.deviation);
   assert.equal(view.totals.afterOnly+view.totals.retained,original.findings.reduce((n,r)=>n+r.deviations.length,0));
  }
+});
+
+import {routeEdit} from './pcb_route_edit.mjs';
+test('routing can align a hidden passive and turn its terminals only on its original face with both nets',()=>{
+ const {snapshot,source}=fixture(),c=snapshot.components[0];
+ c.pads=[-1,1].map((d,i)=>({id:'end'+i,x:d*4,y:0,number:String(i+1),layer:1,type:0,net:'n'+i,
+  bbox:{minX:d*4-1,maxX:d*4+1,minY:-1,maxY:1}}));
+ snapshot.designators[0].visible=false;
+ const rows=readRecords(source);
+ rows.push({head:{type:'POUR',id:'plane'},atom:{layerId:15}});
+ Object.assign(rows.find(r=>r.head.id===c.id+'text').atom,{valueVisible:false,layerId:3});
+ const plan={policy:{assemblyOnly:[c.ref],routeLimits:[{net:'n0',layer:1,maxBends:0}]},
+  lines:[['n0',1,6,34,20,44,20],['n1',1,6,26,20,16,20]],placements:[{ref:c.ref,x:30,y:20,rotation:180}]};
+ const project=(patch={})=>routeEdit({source,records:structuredClone(rows),snapshot,plan:{...plan,...patch}});
+ const {next,moved}=project();
+ assert.deepEqual(next.components[0].pads.map(p=>[p.net,p.x,p.y,p.layer]),[['n0',34,20,1],['n1',26,20,1]]);
+ assert.equal(moved[0].layer,1);
+ assert.equal(next.designators[0].visible,false);
+ assert.equal(snapshot.components[0].x,0);
+ assert.throws(()=>project({lines:plan.lines.slice(1)}),/Unsupported routed/);
+ assert.throws(()=>project({placements:[{...plan.placements[0],layer:2}]}),/Invalid routed/);
+ rows.find(r=>r.head.id===c.id).atom.locked=true;
+ assert.throws(()=>project(),/Unsupported routed/);
+});
+
+import {padInteriorTees} from './pcb_route_edit.mjs';
+import {checkAppendResidue} from './pcb_restore_copper.mjs';
+test('failed append identifies only recorded residues on both sides of restoration',()=>{
+ const report=()=>({results:[],deterministicPass:true,deviationCount:0});
+ const removed={LINE:['bad'],VIA:['hole']},a=report(),b=report();
+ const keep={id:'prior',net:'bus',x:5,y:0};
+ const before={routeLines:[keep,{...keep,id:'bad'}],viaDrills:[{...keep,id:'hole',x:9}]};
+ assert.equal(checkAppendResidue(a,before,removed),2);
+ assert.equal(a.deviationCount,2);assert.equal(a.deterministicPass,false);
+ assert.deepEqual(a.results[0].deviations.map(t=>[t.id,t.at]),[['bad',[5,0]],['hole',[9,0]]]);
+ assert.equal(checkAppendResidue(b,{routeLines:[keep],viaDrills:[]},removed),0);
+ assert.equal(b.deterministicPass,true);
+});
+test('new pad spans flag intermediate centres in either direction but allow separate pad landings',()=>{
+ const pads=[0,50,100,150].map(y=>({x:0,y,net:'bus',layer:1,type:0,id:String(y),bbox:{minX:-10,maxX:10,minY:y-10,maxY:y+10}}));
+ const line=(y,Y,x=0)=>['bus',1,6,x,y,x,Y];
+ for(const span of [line(0,150),line(150,0)]){
+  assert.deepEqual(padInteriorTees([span],[span],pads).map(i=>[i.kind,i.at]),
+   [50,100].map(y=>['pad-chain-interior-split',[0,y]]));
+  assert.deepEqual(padInteriorTees([span],[],pads),[]);
+ }
+ for(const traces of [[line(0,45),line(55,95),line(105,150)],[line(0,150,4)]])
+  assert.deepEqual(padInteriorTees(traces,traces,pads),[]);
+});
+test('a new pad-to-via span through another pad centre identifies the native split in either direction',()=>{
+ const pads=[0,20].map(x=>({net:'a',type:0,layer:1,id:'p'+x,x,y:.02,bbox:{minX:x-5,maxX:x+5,minY:-5,maxY:5}}));
+ const vias=[['a',40,0,8,4]];
+ const check=(segments,v=vias)=>padInteriorTees(segments,segments,pads,v);
+ for(const [a,b] of [[0,40],[40,0]]){
+  const span=['a',1,4,a,0,b,0];
+  const [issue]=check([span]);
+  assert.equal(issue.kind,'pad-via-interior-split');
+  assert.equal(issue.pad,'p20');
+  assert.deepEqual(issue.via,[40,0]);
+  assert.deepEqual(check([span],[]),[]);
+ }
+ assert.deepEqual(check([['a',1,4,0,0,18,0],['a',1,4,22,0,40,0]]),[]);
+ assert.deepEqual(check([['a',2,4,0,0,40,0]]),[]);
+});
+test('a newly generated tee within a surface pad reports the interior stub before native splitting',()=>{
+ const pads=[{net:'a',layer:1,type:0,id:'p',bbox:{minX:0,minY:0,maxX:24,maxY:24}}];
+ const leg=['a',1,5,12,18,40,18],trunk=['a',1,5,12,52,12,12];
+ const split=[['a',1,5,12,52,12,18],['a',1,5,12,18,12,12]];
+ for(const segments of [[trunk],split]){
+  const [d]=padInteriorTees([leg,...segments],segments,pads);
+  assert.equal(d.pad,'p');assert.deepEqual(d.at,[12,18]);assert.deepEqual(d.stub,[12,12]);
+ }
+ for(const lines of [[leg,split[0]],[leg,['a',1,5,6,52,6,12]],[leg,['a',2,5,12,52,12,12]]])
+  assert.deepEqual(padInteriorTees(lines,lines,pads),[]);
+ assert.deepEqual(padInteriorTees([leg,trunk],[],pads),[]);
+});
+
+test('two added collinear ends at one pad can be lost during editor reload',()=>{
+ const pad={type:0,layer:1,net:'test',id:'p',bbox:{minX:-10,minY:-10,maxX:10,maxY:10}};
+ const line=(a,b)=>['test',1,8,0,a,0,b];
+ for(const pair of [[line(-20,1),line(1,20)],[line(20,1),line(-20,1)],[line(1,-20),line(1,6)]]){
+  const hits=padInteriorTees(pair,pair,[pad]);
+  assert.equal(hits.length,1);assert.equal(hits[0].kind,'collinear-pad-split');
+  assert.deepEqual(hits[0].at,[0,1]);assert.equal(hits[0].pad,pad.id);
+  assert.deepEqual(padInteriorTees(pair,pair.slice(1),[pad]),[]);
+ }
+ for(const pair of [[line(-20,-4),line(4,20)],[line(-20,11),line(11,20)],[line(-20,0),['test',1,8,0,0,20,20]]])
+  assert.deepEqual(padInteriorTees(pair,pair,[pad]),[]);
+});
+
+test('a same-width bridge split at a new off-pad tee identifies both terminals in either direction',()=>{
+ const pads=[0,60].map(x=>({net:'sig',type:0,layer:1,id:'pad'+x,bbox:{minX:x-9,maxX:x+9,minY:-9,maxY:9}}));
+ const line=(x,y,X,Y)=>['sig',1,8,x,y,X,Y];
+ const branch=line(40,0,40,-45);
+ const a=line(0,0,40,0),b=line(40,0,60,0);
+ for(const data of [[a,b,branch],[branch,line(60,0,40,0),line(40,0,0,0)]]){
+  const hits=padInteriorTees(data,data,pads);
+  assert.equal(hits.length,1);assert.equal(hits[0].kind,'split-pad-bridge');
+  assert.deepEqual(hits[0].pads.sort(),['pad0','pad60']);
+  assert.deepEqual(hits[0].at,[40,0]);
+ }
+ for(const data of [[a,b],[a,branch],[a,b,line(40,0,45,0)],[line(0,0,60,0),line(60,-5,60,-30)]])
+  assert.deepEqual(padInteriorTees(data,data,pads),[]);
+ assert.deepEqual(padInteriorTees([a,b,branch],[a,b],pads),[]);
 });

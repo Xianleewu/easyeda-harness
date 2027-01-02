@@ -181,3 +181,18 @@ test('optional paired marks include stroke width in pad clearance and reject out
  assert.ok(!run([mark('a',10,8),ok[1]]).conform);
  assert.ok(!run([mark('a',12),ok[1]]).conform);
 });
+
+test('closed polygon lands use drawing coordinates and still enforce copper and silk limits', () => {
+	const contour = [-42,16,'L',-14,16,-14,-16,-42,-16,-42,16];
+	const audit = (path, silk=[], angle=0) => analyzeFootprintSource([
+		rec('PAD','p1',{layerId:1,num:'1',centerX:-28,centerY:0,padAngle:angle,hole:null,
+			defaultPad:{padType:'POLYGON',path}}),pad(2,28),...silk].join('\n'));
+	assert.equal(audit(contour).conform,true);
+	assert.equal(audit(contour).detail.copperBox.minX,-42);
+	assert.equal(audit(contour,outerSilk).conform,false);
+	assert.equal(audit(contour.map(x=>x===-42?-110:x)).conform,false);
+	for (const path of [contour.slice(0,-2),contour.with(2,'ARC'),contour.with(3,null),
+		contour.with(4,'L'),[0,0,'L',1,1,2,2,0,0]])
+		assert.ok(audit(path).deviations.some(d=>d.kind==='pad-geometry-missing'));
+	assert.equal(audit(contour,[],45).conform,false);
+});

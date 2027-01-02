@@ -1,11 +1,14 @@
 // Folder readback never writes. Native engine trials below require a distinct,
 // disposable CLI session and a single-use receipt.
 import {spawnSync} from 'node:child_process';
-import {realpathSync,writeFileSync,readFileSync} from 'node:fs';
+import {openPadIndex} from './pcb_placement_qc.mjs';
+import {bindPlaneFillEnds} from './pcb_plane_tree.mjs';
+import {existsSync,realpathSync,writeFileSync,readFileSync} from 'node:fs';
 import path from 'node:path';
 import {SNAPSHOT_CODE,assertRenderedTextCoverage} from './bridge_windows.mjs';
 import {parseNetLabels,assertNetLabelCoverage,enrichNetLabels} from './source_labels.mjs';
 import {buildLiveFootprintReadCode,extractFootprintEvidence} from './commercial_judge.mjs';
+import {readRecords} from './source_transaction.mjs';
 
 export function boundFolderFootprints(value,refs){
   const project=value.doc?.parentProjectUuid;
@@ -74,7 +77,7 @@ export function validateBoardNetlist(doc,after,text,uuid,snapshot){
   return {doc,netlist};
 }
 
-export async function readFolderPcb(session,uuid,outDir,netlistOnly=false){
+export async function readFolderPcb(session,uuid,outDir,netlistOnly=false,ratlinesOnly=false,gerberOnly=false){
   if(!session||!/^[0-9a-f]{16,32}$/i.test(uuid))throw Error('Expected session and PCB UUID');
   const read=async code=>cli('invoke','--session',session,'--code',code).value;
   const document=await read(`
@@ -91,6 +94,17 @@ export async function readFolderPcb(session,uuid,outDir,netlistOnly=false){
     }
     throw Error('PCB source not ready');
   `);
+  if(gerberOnly){
+    const {exportFolderGerber}=await import('./pcb_route_export.mjs');
+    return exportFolderGerber({document,read,outDir,session});
+  }
+  if(ratlinesOnly){
+    const {captureRatlines}=await import('./pcb_ratline_readback.mjs');
+    const items=await captureRatlines(document,read);
+    const target=path.join(outDir,'pcb-ratlines.json');
+    writeFileSync(target,JSON.stringify({document,items}),{mode:0o600,flag:'wx'});
+    return {target,ratlines:items.length};
+  }
   if(netlistOnly){
     const {after,text}=await read(`const text=await eda.pcb_Net.getNetlist('JLCEDA');
       return {text,after:await eda.dmt_SelectControl.getCurrentDocumentInfo()};`);
@@ -286,7 +300,74 @@ export function nativePairFailures(log) {
   return failures;
 }
 
+// The grid pitch is a request. The editor may coarsen it for the node
+// budget. Attribute a bare pin only when the measured net and ball are unique.
+export function nativeGridEvidence(log,requested,snapshot){
+  const grids=[],sealed=[];
+  for(const {message} of Array.isArray(log?.logs)?log.logs:[]){
+    const grid=/\bgrid (\d+) x (\d+) pitch ([\d.]+) routing layers\b/.exec(message);
+    if(grid&&+grid[1]>0&&+grid[2]>0&&+grid[3]>0){
+      const [,cols,rows,pitch]=grid;
+      grids.push({cols:+cols,rows:+rows,pitchMil:+pitch});
+    }
+    if(!message?.includes('sealed precheck:'))continue;
+    for(const [,ref,number,net] of message.matchAll(/(?:^|\s)([^\s.]*)\.([^\s(]+)\(([^()]+)\)/g)){
+      const hits=(snapshot?.components??[]).flatMap(c=>ref&&c.ref!==ref?[]:
+        c.pads.filter(p=>p.net===net&&String(p.number)===number)
+          .map(p=>({ref:c.ref,id:p.id,x:p.x,y:p.y,layer:p.layer})));
+      sealed.push({number,net,match:hits.length===1?hits[0]:null,candidates:hits.length});
+    }
+  }
+  const pitch=requested?.pitch;
+  const mismatch=Number.isFinite(pitch)&&grids.length>0?
+    grids.some(g=>Math.abs(g.pitchMil-pitch)>.000051):null;
+  return {requested:requested??null,grids,mismatch,sealed};
+}
+
 // The polling process can exit while the native worker keeps running.
+// Explain blank component names without repairing the native log or counting
+// a failed pair as routed. Only point-to-point pairs can identify both ends.
+export function pairEndpointEvidence(failures,snapshot,source,before) {
+  const stable=text=>readRecords(text).map(({head,atom,raw})=>{
+    if(head.type!=='DOCHEAD')return raw;
+    const {client,updateTime,version,...identity}=atom;
+    return JSON.stringify({head,identity});
+  }).join('\n');
+  if(stable(source)!==stable(before))throw Error('Changed sandbox source for pair evidence');
+  const pairs=new Map();
+  for(const {head,atom} of readRecords(source)){
+    if(head.type!=='NET'||!atom?.differentialName)continue;
+    const [type,net]=JSON.parse(head.id);
+    if(type!=='NET'||!net||typeof atom.isPositiveNet!=='boolean')continue;
+    const key=atom.differentialName;
+    if(!pairs.has(key))pairs.set(key,[]);
+    pairs.get(key).push({net,positive:atom.isPositiveNet});
+  }
+  return failures.map(({index,pair,from,to})=>{
+    const legs=pairs.get(pair)??[];
+    const result={index,pair,status:'unresolved'};
+    if(legs.length!==2||legs[0].positive===legs[1].positive||legs[0].net===legs[1].net)return result;
+    const nets=[true,false].map(sign=>legs.find(l=>l.positive===sign).net);
+    const endpoints=nets.map(net=>snapshot.components.flatMap(c=>c.pads.filter(p=>p.net===net)
+      .map(p=>({component:c.id,ref:c.ref,pad:p.id,number:p.number,net,x:p.x,y:p.y}))));
+    if(endpoints.some(side=>side.length!==2)||snapshot.freePads?.some(p=>nets.includes(p.net)))return result;
+    const matches=[];
+    for(const positive of endpoints[0])for(const negative of endpoints[1]){
+      const first=[positive,negative];
+      const second=endpoints.map((pads,i)=>pads.find(p=>p!==first[i]));
+      const sides=[first,second];
+      if(!sides.every(([p,n])=>p.component&&p.component===n.component&&p.ref&&p.ref===n.ref))continue;
+      if(first[0].component===second[0].component||first[0].ref===second[0].ref)continue;
+      if([from,to].every((text,i)=>{
+        const tokens=text.split('/');
+        return tokens.length===2&&sides[i].every(({ref,number},j)=>
+          tokens[j]==='.'+number||tokens[j]===ref+'.'+number);
+      }))matches.push({from:first,to:second});
+    }
+    return matches.length===1?{index,pair,status:'distinct-components',...matches[0]}:result;
+  });
+}
+
 // A log's last progress event is not proof that the job completed.
 export function routeJobEvidence(jobId,status,log) {
   if(typeof jobId!=='string'||!jobId||status?.jobId!==jobId||!status.state)
@@ -307,6 +388,23 @@ export function inspectRouteSandbox(outDir,requestedSession) {
     '||d?.parentProjectUuid!=='+JSON.stringify(document.parentProjectUuid)+'||d?.documentType!==3)throw Error("Wrong PCB");'+
     'const id='+JSON.stringify(jobId)+';return {log:await eda.pcb_Document.getAutoJobLog(id),status:await eda.pcb_Document.getAutoJobStatus(id)};').value;
   const report=routeJobEvidence(jobId,result.status,result.log);
+  if(report.pairFailures.length){
+    const snapshot=JSON.parse(readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8'));
+    const before=readFileSync(path.join(folder,'before.txt'),'utf8');
+    if(snapshot.document.uuid!==document.uuid||snapshot.document.parentProjectUuid!==document.parentProjectUuid)
+      throw Error('Pair evidence requires the original sandbox snapshot');
+    report.pairEndpoints=pairEndpointEvidence(report.pairFailures,snapshot,
+      readFileSync(path.join(outDir,'pcb-snapshot.source.txt'),'utf8'),before);
+    writeFileSync(path.join(folder,'pair-endpoints.json'),JSON.stringify(report.pairEndpoints));
+  }
+  const request=path.join(folder,'grid-request.json');
+  if(existsSync(request)){
+    const {grid,id}=JSON.parse(readFileSync(request,'utf8'));
+    if(id!==jobId)throw Error('Grid evidence belongs to a different job');
+    const snapshot=JSON.parse(readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8'));
+    report.grid=nativeGridEvidence(result.log,grid,snapshot);
+    writeFileSync(path.join(folder,'grid-evidence.json'),JSON.stringify(report.grid));
+  }
   writeFileSync(path.join(folder,'native-log.json'),JSON.stringify(result.log??{}));
   writeFileSync(path.join(folder,'observed-status.json'),JSON.stringify(result.status));
   writeFileSync(path.join(folder,'pair-failures.json'),JSON.stringify(report.pairFailures));
@@ -318,6 +416,32 @@ export function onlyPourConflicts(report,snapshot){
   return snapshot.drc?.verified===true&&issues?.length>0&&
     report.results.every(r=>r.pass||r.id==='PCB-NATIVE-DRC')&&
     issues.every(r=>r.errorType==='Clearance Error'&&[r.obj1,r.obj2].some(o=>o?.typeName==='Copper Region(Filled)'));
+}
+
+// In the editor job API only ULTRA_FAST consumes engineConfig. Conversely
+// ULTRA_FAST ignores the outer RoutingNets whitelist, layers and ignoreNets.
+export function validateRoutingScope(options,snapshot){
+  const config=options?.engineConfig;
+  if(options?.optimization!==2){
+    if(config!==undefined)throw Error('Native router ignores engineConfig without optimization: 2');
+    return;
+  }
+  if(options.layers||options.ignoreNets)
+    throw Error('Use engineConfig.layers and engineConfig.skipNets with optimization: 2');
+  if(options.RoutingNets===undefined)return;
+  const wanted=options.RoutingNets;
+  if(!Array.isArray(wanted)||!wanted.length||!Array.isArray(config?.skipNets))
+    throw Error('Scoped fast routing requires a net list and explicit skipNets');
+  const allowed=new Set(wanted),skipped=new Set(config.skipNets);
+  const endpoints=new Map();
+  for(const c of snapshot.components)for(const p of c.pads||[]){
+    if(p.net&&!endpoints.has(p.net))endpoints.set(p.net,[c.ref,p.number,p.x,p.y]);
+  }
+  for(const [net,at] of endpoints)if(allowed.has(net)===skipped.has(net))
+    throw Error('Routing scope mismatch at '+JSON.stringify({net,at}));
+  for(const net of wanted)if(!endpoints.has(net))throw Error('Unmeasured routing net '+net);
+  for(const pair of config.extraPairs||[])if(!allowed.has(pair.p)||!allowed.has(pair.n))
+    throw Error('Pair outside routing scope '+pair.name);
 }
 
 // An explicitly authorized diagnostic on a disposable, headless project only.
@@ -333,27 +457,75 @@ export function canTrialFrozenBoard(plan,report,snapshot){
      snapshot.drc?.verified!==true||!Array.isArray(rows)||!Array.isArray(nets)||!nets.length||
      plan.rebuildAfter!==true||options.existingPrimitiveMode!=='keep'||options.engineConfig?.keepExisting!==true)
     return false;
-  const open=new Set(rows.filter(r=>r.errorType==='Connection Error').map(r=>r.net));
+  const {openNet}=openPadIndex(snapshot);
+  const open=new Set(rows.map(r=>r.errorType==='Connection Error'?r.net:openNet(r)));
   if(nets.some(n=>typeof n!=='string'||!n.trim()||!open.has(n)))return false;
-  return rows.every(f=>f.errorType==='Connection Error'||(f.errorType==='Differential Pair Error'&&
+  return rows.every(f=>f.errorType==='Connection Error'||openNet(f)||(f.errorType==='Differential Pair Error'&&
     f.explanation?.param?.type==='DifferentPairLengthError'&&Array.isArray(f.objs)&&f.objs.length===2&&
     f.objs.every(n=>!nets.includes(n))))&&report.results.every(r=>r.pass||r.id==='PCB-NATIVE-DRC'||
     (r.id==='PCB-PLACEMENT'&&r.deviations.every(d=>['off-grid-origin','component-clearance'].includes(d.kind))));
 }
 
+// Native per-object findings in a newly opened scratch project can name
+// an unfilled reference plane's stitches. Bind every such ID to its source
+// object and compare the multisets again after the isolated refill.
+export function repourOpenKeys(snapshot,reference,cache){
+  const {openNet,nets}=openPadIndex(snapshot);
+  const keys=[];
+  for(const f of snapshot.drc.findings){
+    if(cache&&reference&&f.errorType==='Safe Spacing'&&f.obj1Type==='Copper Region(Filled)'&&
+       cache.ids.includes(f.obj1)&&f.layerIds?.includes(cache.layer)&&
+       ['Via','Hole'].includes(f.obj2Type)&&snapshot.viaDrills?.some(v=>
+         v.id===f.obj2&&v.net&&v.net!==reference&&Math.hypot(v.x-f.position?.x,v.y-f.position?.y)<=v.outer/2+.001)){
+      keys.push(JSON.stringify(['stale-fill',f.obj1,f.obj2,f.obj2Type]));continue;
+    }
+    if(f.errorType==='Connection Error'&&typeof f.net==='string'&&f.net.trim()){
+      keys.push(JSON.stringify(['net',f.net]));continue;
+    }
+    if(!reference||f.errorType!=='No Connection'||f.ruleName!=='Common'||!f.obj1||f.obj2)return null;
+    let net=openNet(f);
+    if(!net){
+      const list=f.obj1Type==='Via'?snapshot.viaDrills:f.obj1Type==='Fill Region'?snapshot.fills:null;
+      const hits=list?.filter(o=>o.id===f.obj1);
+      if(hits?.length!==1||!(nets.get(reference)?.size>1))return null;
+      net=f.obj1Type==='Via'?hits[0].net:hits[0].netName;
+      if(net!==reference||(f.net&&f.net!==net))return null;
+    }
+    keys.push(JSON.stringify([f.obj1Type,f.obj1,net]));
+  }
+  return keys;
+}
+
 // A repour trial cannot invoke the router or accept a board for manufacture.
 // Require complete placement locks and open connections as the only native issue.
-export function frozenRepourTrial(plan,report,snapshot){
+export function frozenRepourTrial(plan,report,snapshot,cache){
   const parts=snapshot.components,locked=plan.policy?.preservedPositions;
   const rows=snapshot.drc?.findings;
   return plan.action==='rebuild-copper'&&plan.deferPlacementForTrial===true&&
     !plan.options&&!!parts?.length&&!!locked&&Object.keys(locked).length===parts.length&&
     parts.every(p=>Object.hasOwn(locked,p.ref))&&
     report.results.some(r=>r.id==='PCB-PRESERVED-PLACEMENT'&&r.pass)&&
-    report.results.every(r=>r.pass||(r.id==='PCB-PLACEMENT'&&r.deviations.every(d=>
+    report.results.every(r=>r.pass||(plan.refillReference&&r.id==='PCB-NATIVE-DRC'&&
+      r.deviations.every(d=>d.errorType==='No Connection'||cache&&d.errorType==='Safe Spacing'))||(r.id==='PCB-PLACEMENT'&&r.deviations.every(d=>
       ['off-grid-origin','component-clearance'].includes(d.kind))))&&
     snapshot.drc?.verified===true&&Array.isArray(rows)&&
-    rows.every(f=>f.errorType==='Connection Error'&&typeof f.net==='string'&&f.net.trim());
+    repourOpenKeys(snapshot,plan.refillReference,cache)!==null;
+}
+
+// Inspect native property differences in a disposable project. Never save or
+// promote the result of this diagnostic, even if its DRC becomes clean.
+export function importDiagnosticTarget(profile,snapshot,page){
+  const doc=snapshot.document,pcb=profile.pcbs?.[doc.uuid];
+  const sch=profile.schematics?.[profile.sheets?.[page?.doc?.uuid]?.schematic];
+  const {openNet}=openPadIndex(snapshot);
+  const conflicts=snapshot.drc?.findings?.filter(f=>!openNet(f)&&f.errorType!=='Connection Error');
+  if(!pcb?.board||pcb.uuid!==doc.uuid||!sch?.uuid||sch.board!==pcb.board||
+     !doc.parentProjectUuid||page?.doc?.parentProjectUuid!==doc.parentProjectUuid||
+     page?.netlist?.projectId!==doc.parentProjectUuid||page.drc?.length!==0||
+     snapshot.drc?.verified!==true||conflicts?.length!==1||conflicts[0].errorType!=='Netlist Error'||
+     conflicts[0].ruleName!=='Import Changes'||conflicts[0].obj1Type!=='Schematic Netlist'||
+     conflicts[0].obj2Type!=='PCB Netlist')throw Error('Unbound native import diagnostic');
+  return sch.uuid;
 }
 
 export async function nativeRouteSandbox({cmd,args,repo,outDir}){
@@ -377,24 +549,49 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   const report=judgePcbPlacement(snapshot,{...plan.policy,stage:'placement'});
   const repour=plan.action==='rebuild-copper';
   const frozen=canTrialFrozenBoard(plan,report,snapshot);
-  const trial=frozenRepourTrial(plan,report,snapshot)&&snapshot.drc.findings.length>0;
+  let cache;
+  if(repour&&plan.refillReference&&snapshot.drc.planeTree?.net===plan.refillReference){
+    const rows=readRecords(source);
+    const plane=rows.find(r=>r.head.type==='POUR'&&r.atom.netName===plan.refillReference);
+    const cached=plane&&rows.find(r=>r.head.type==='POURED'&&r.head.id===JSON.stringify(['POURED',plane.head.id]));
+    if(cached)cache={layer:plane.atom.layerId,ids:cached.atom.pourFill.filter(f=>f.fill&&f.id).map(f=>f.id)};
+  }
+  const trial=frozenRepourTrial(plan,report,snapshot,cache)&&snapshot.drc.findings.length>0;
   const ready=plan.action==='isolated-local-repair'?frozen:report.deterministicPass||trial||(repour&&onlyPourConflicts(report,snapshot));
   const context=file('pcb-context.json'),receipt=file('pcb-preflight-receipt.json');
+  let diagnostic;
+  if(plan.action==='diagnose-import'){
+    if(!/^[a-f0-9]{16}$/.test(plan.page)||plan.options)throw Error('Expected one measured page');
+    const page=JSON.parse(load(file('native-'+plan.page+'.json'))).value;
+    const pn=JSON.parse(load(file('pcb-netlist.json')));
+    if(page.doc.uuid!==plan.page||pn.doc.uuid!==doc.uuid||pn.doc.parentProjectUuid!==doc.parentProjectUuid)
+      throw Error('Unbound native netlists');
+    diagnostic=importDiagnosticTarget(JSON.parse(load(active.path)).profile,snapshot,page);
+    const {checkAssemblyPair}=await import('./review_board.mjs');
+    checkAssemblyPair(page.netlist.components,pn.netlist.components,snapshot);
+  }
+  if(!repour&&!diagnostic)validateRoutingScope(plan.options,snapshot);
   if(cmd==='check'){
     const contextText=JSON.stringify({document:doc,session,manifest:active.path,report,actionQueue:report.results.filter(r=>!r.pass)});
     writeFileSync(context,contextText);
-    if(!ready)throw Error('Placement checks failed, see pcb-context.json');
+    if(!ready&&!diagnostic)throw Error('Placement checks failed, see pcb-context.json');
     writeFileSync(receipt,JSON.stringify(createPcbReceipt({repo,source,contextText,planText,planPath,snapshotText,documentUuid})));
     return {session,documentUuid,deviation:report.deviationCount,unrouted:snapshot.drc.findings.length};
   }
   const contextText=load(context);
-  if(!ready||cmd!=='api'||JSON.parse(contextText).session!==session)throw Error('Missing placement preflight');
+  if((!ready&&!diagnostic)||cmd!=='api'||JSON.parse(contextText).session!==session)throw Error('Missing placement preflight');
   const verdict=verifyPcbReceipt(JSON.parse(load(receipt)),{repo,source,contextText,planText,snapshotText,documentUuid});
   if(!verdict.pass)throw Error(verdict.problems.join(', '));
   const resultDir=file('routing-experiment');
   mkdirSync(resultDir,{mode:0o700});
   writeFileSync(path.join(resultDir,'before.txt'),source);
   writeFileSync(receipt,JSON.stringify({invalidated:'native scratch job started'}));
+  if(diagnostic){
+    const imported=invoke(guard+'return await eda.pcb_Document.importChanges('+JSON.stringify(diagnostic)+',true);');
+    if(imported!==true)throw Error('Native import declined in sandbox');
+    const after=await readFolderPcb(session,doc.uuid,resultDir);
+    return {...after,diagnostic:true,saved:false,manufacturingAccepted:false};
+  }
   if(repour){
     invoke(guard+'const a=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();return a.length;');
     const after=await readFolderPcb(session,doc.uuid,resultDir);
@@ -404,14 +601,15 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
       const fixed=s=>canonicalPcbSource(s.split('\n').filter(l=>!l.startsWith('{"type":"POURED"')).join('\n'));
       if(fixed(source)!==fixed(load(updated.sourceArtifact))||!frozenRepourTrial(plan,post,updated))
         throw Error('Repour changed authored geometry or introduced a non-connection failure');
-      const remaining=snapshot.drc.findings.map(r=>r.net);
-      for(const row of updated.drc.findings){
-        const i=remaining.indexOf(row.net);
-        if(i<0)throw Error('New connection finding on '+row.net);
+      const remaining=repourOpenKeys(snapshot,plan.refillReference,cache);
+      const findings=cache?bindPlaneFillEnds(snapshot,source,updated,load(updated.sourceArtifact)):updated.drc.findings;
+      for(const key of repourOpenKeys({...updated,drc:{...updated.drc,findings}},plan.refillReference)){
+        const i=remaining.indexOf(key);
+        if(i<0)throw Error('New connection finding on '+key);
         remaining.splice(i,1);
       }
     }
-    if((!trial&&!post.deterministicPass)||
+    if((!trial&&!post.deterministicPass)||(plan.refillReference&&!post.deterministicPass)||
       updated.drc.findings.length>=snapshot.drc.findings.length)throw Error('Native pour rebuild did not converge');
     return {...after,saved:false,manufacturingAccepted:false};
   }
@@ -419,6 +617,8 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   if(!jobId)throw Error('Native routing job unavailable');
   const statusFile=path.join(resultDir,'job.json');
   writeFileSync(statusFile,JSON.stringify({jobId,session}));
+  const grid=plan.options?.engineConfig?.grid;
+  if(grid)writeFileSync(path.join(resultDir,'grid-request.json'),JSON.stringify({id:jobId,grid}));
   for(;;){
     await new Promise(r=>setTimeout(r,3000));
     const status=invoke(guard+'return await eda.pcb_Document.getAutoJobStatus('+JSON.stringify(jobId)+');');

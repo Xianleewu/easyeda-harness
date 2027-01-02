@@ -51,17 +51,34 @@ export function verifyPcbDsn(text,snapshot,{toleranceMil=0.02}={}){
  for(const axis of ['X','Y'])if(Math.abs((dsnBox['max'+axis]-dsnBox['min'+axis])-(board['max'+axis]-board['min'+axis]))>toleranceMil)deviations.push({kind:'dsn-outline-size',axis,expected:board,actual:dsnBox});
  const library=one(tree,'library'),images=new Map(),padstacks=new Set(children(library,'padstack').map(n=>n[1]));
  for(const image of children(library,'image')){if(images.has(image[1]))throw Error('Duplicate DSN image');images.set(image[1],image);}
- const pins=new Map();
+ const pins=new Map(),polygons=new Map();
+ for(const stack of children(library,'padstack')){
+  const shapes=children(stack,'shape');
+  const poly=shapes[0]?.[1];
+  if(shapes.length!==1||poly?.[0]!=='polygon'||poly.length<9||poly.length%2===0)continue;
+  const points=[];
+  for(let i=3;i<poly.length;i+=2)points.push([number(poly[i])*scale,number(poly[i+1])*scale]);
+  polygons.set(stack[1],points);
+ }
  for(const component of children(one(tree,'placement'),'component')){
   const image=images.get(component[1]);if(!image)throw Error('Missing DSN image');
   for(const place of children(component,'place')){
    const [,,px,py,side,angle]=place,a=number(angle);
-   if(side!=='front'||![0,90,180,270].includes(a))throw Error('Unsupported DSN placement transform');
+   const back=side==='back',owner=snapshot.components.find(c=>c.ref===place[1]);
+   if((side!=='front'&&!back)||![0,90,180,270].includes(a)||
+      (back&&(owner?.layer!==2||!Number.isFinite(owner.rotation)||Math.abs((owner.rotation-a-180)%360)>1e-6))||
+      (!back&&owner?.layer===2))throw Error('Unsupported DSN placement transform');
    for(const pin of children(image,'pin')){
     if(pin.length!==5||!padstacks.has(pin[1]))throw Error('Incomplete DSN pin/padstack');
-    const x=number(pin[3]),y=number(pin[4]),r=a===0?[x,y]:a===90?[-y,x]:a===180?[-x,-y]:[y,-x];
+    const x=number(pin[3])*(back?-1:1),y=number(pin[4]),r=a===0?[x,y]:a===90?[-y,x]:a===180?[-x,-y]:[y,-x];
     const key=place[1]+'-'+pin[2];if(pins.has(key))throw Error('Duplicate DSN pin identity');
-    pins.set(key,{id:key,x:(number(px)+r[0])*scale,y:(number(py)+r[1])*scale,net:''});
+    const value={id:key,x:(number(px)+r[0])*scale,y:(number(py)+r[1])*scale,net:''};
+    if(polygons.has(pin[1]))value.bounds=box(polygons.get(pin[1]).map(([u,v])=>{
+     if(back)u=-u;
+     const [i,j]=a===0?[u,v]:a===90?[-v,u]:a===180?[-u,-v]:[v,-u];
+     return [value.x+i,value.y+j];
+    }));
+    pins.set(key,value);
    }
   }
  }
@@ -75,17 +92,26 @@ export function verifyPcbDsn(text,snapshot,{toleranceMil=0.02}={}){
   // SDK pad origins are quantized to 0.1 mil in affected editor versions;
   // measured pad boxes retain precision. Use their center only when the SDK
   // value agrees within its half-quantum, without increasing DSN tolerance.
-  let x=p.x,y=p.y;
+  let x=p.x,y=p.y,polygon=false;
   if(p.bbox){
    const cx=(p.bbox.minX+p.bbox.maxX)/2,cy=(p.bbox.minY+p.bbox.maxY)/2;
-   if(![cx,cy,x,y].every(Number.isFinite)||Math.abs(cx-x)>.050001||Math.abs(cy-y)>.050001){deviations.push({kind:'dsn-unproven-pad-center',ref:c.ref,pad:p.number,at:[x,y],bbox:p.bbox});continue;}
+   if(![cx,cy,x,y].every(Number.isFinite)||Math.abs(cx-x)>.050001||Math.abs(cy-y)>.050001){
+    // A non-centred polygon has a distinct electrical origin. Require
+    // the named pin, measured SDK origin and all four transformed extents.
+    const q=pins.get(c.ref+'-'+p.number);
+    if(!q?.bounds||![x,y].every(Number.isFinite)||Math.abs(q.x-x-dx)>.050001||Math.abs(q.y-y-dy)>.050001||
+      Object.keys(q.bounds).some(k=>!Number.isFinite(p.bbox[k])||Math.abs(q.bounds[k]-p.bbox[k]-(k.endsWith('X')?dx:dy))>toleranceMil)){
+     deviations.push({kind:'dsn-unproven-pad-center',ref:c.ref,pad:p.number,at:[x,y],bbox:p.bbox});continue;
+    }
+    polygon=true;
+   }
    x=cx;y=cy;
   }
-  const matches=[...pins.values()].filter(q=>Math.abs(q.x-(x+dx))<=toleranceMil&&Math.abs(q.y-(y+dy))<=toleranceMil);
+  const matches=polygon?[pins.get(c.ref+'-'+p.number)]:[...pins.values()].filter(q=>Math.abs(q.x-(x+dx))<=toleranceMil&&Math.abs(q.y-(y+dy))<=toleranceMil);
   if(matches.length!==1){deviations.push({kind:'dsn-pad-coverage',ref:c.ref,pad:p.number,at:[p.x,p.y],matches:matches.map(q=>q.id)});continue;}
   const q=matches[0];pins.delete(q.id);
   if(q.net!==(p.net||''))deviations.push({kind:'dsn-pad-net',ref:c.ref,pad:p.number,at:[p.x,p.y],expected:p.net||'',actual:q.net});
-  coverage.push({ref:c.ref,pad:p.number,nativePin:q.id,net:q.net,at:[x,y],coordinateEvidence:p.bbox?'measured-pad-bbox-center':'sdk-origin'});
+  coverage.push({ref:c.ref,pad:p.number,nativePin:q.id,net:q.net,at:polygon?[p.x,p.y]:[x,y],coordinateEvidence:polygon?'polygon-extents-and-sdk-origin':p.bbox?'measured-pad-bbox-center':'sdk-origin'});
  }
  for(const q of pins.values())deviations.push({kind:'dsn-unexpected-pad',id:q.id,at:[q.x-dx,q.y-dy],net:q.net});
  const netRules=children(network,'class').map(row=>({id:row[1],nets:row.slice(2).filter(x=>typeof x==='string'),

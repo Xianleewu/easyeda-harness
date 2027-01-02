@@ -19,6 +19,12 @@ test('a null inherited rail caption needs the exact same instance, library ident
  for(const s of [src.replace('identity','changed'),src.replace('null','""'),src.replace('"x":0','"x":1'),src.split('\n').slice(0,3).join('\n')])
    assert.equal(check(s),undefined);
  assert.equal(check(src,[]),undefined);
+ const bare=src.split('\n').slice(0,3).join('\n');
+ const native={...flag,nameVisible:false,bbox:{minX:0,minY:0,maxX:1,maxY:2}};
+ const inherit=(s,f)=>inheritedFlagNames(bare,s,{netflags:[f]},{p:'netflag'}).get('p');
+ assert.equal(inherit(bare,native),'named');
+ assert.equal(inherit(bare,flag),undefined);
+ assert.equal(inherit(bare.replace('identity','changed'),native),undefined);
 });
 
 test('multi-sheet preflight keeps remote project pins immutable, identified by original source and geometry',()=>{

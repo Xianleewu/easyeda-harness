@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {waitForSchematic,diagnostic,detailedPcbFindings,fullNetlist} from './editor_checks.mjs';
+import {lastPcbDrc,waitForSchematic,diagnostic,detailedPcbFindings,fullNetlist} from './editor_checks.mjs';
 import {backendFor,checkedTool} from './editor_mcp.mjs';
 
 test('pinned sessions cannot silently switch to a different transport',()=>{
@@ -84,4 +84,18 @@ test('a successful MCP response with violations fails the diagnostic and never i
   let calls=0;
   await assert.rejects(diagnostic('--drc',{status:async()=>({...state,documentUuid:String(++calls)}),send}),/Target changed/);
   await assert.rejects(diagnostic('--drc',{status:async()=>state,send:async()=>({ok:true,incomplete:true})}),/Incomplete/);
+});
+
+test('last PCB DRC preserves client objects and location without triggering another check',async()=>{
+  const doc={documentType:3,uuid:'board',parentProjectUuid:'project'};
+  const finding={errorType:'Safe Spacing',obj1:'pad',obj2:'slot',position:{x:25,y:10}};
+  const result={state:'failed',failedItems:0,totalCount:1,violations:[finding]};
+  let active=doc;
+  const eda={dmt_SelectControl:{getCurrentDocumentInfo:async()=>active},
+    pcb_Drc:{getDrcResult:async()=>result}};
+  const read=()=>lastPcbDrc(eda,doc.uuid,doc.parentProjectUuid);
+  assert.deepEqual(detailedPcbFindings((await read()).result),[finding]);
+  eda.pcb_Drc.getDrcResult=async()=>{active={...doc,parentProjectUuid:'other'};return result;};
+  await assert.rejects(read,/PCB changed/);
+  await assert.rejects(read,/PCB changed/);
 });

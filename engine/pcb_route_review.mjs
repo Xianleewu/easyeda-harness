@@ -88,6 +88,16 @@ export function inspectRetracedCopper(source){
   if(!groups.has(key))groups.set(key,[]);
   const lines=groups.get(key),dx=(X-x)/len,dy=(Y-y)/len;
   for(const b of lines){
+   // A round end cap can swallow the entire narrower trace, even when
+   // the two centerlines have no interval in common.
+   const sharesEnd=[ [x,y],[X,Y] ].some(([u,v])=>
+    (u===b.x&&v===b.y)||(u===b.X&&v===b.Y));
+   if(sharesEnd&&Math.abs(width-b.width)/2>=(width<b.width?len:Math.hypot(b.X-b.x,b.Y-b.y))){
+    const narrow=width<b.width?{id:head.id,x,y,X,Y}:b;
+    hits.push({kind:'track-inside-endcap',net,layer,ids:[narrow.id,width<b.width?b.id:head.id],
+     endpoints:[{x:narrow.x,y:narrow.y},{x:narrow.X,y:narrow.Y}]});
+    continue;
+   }
    // The native editor quantizes pad coordinates to tenths of a mil.
    const tolerance=Math.min(0.1,Math.min(width,b.width)/20);
    if(Math.abs(dx*b.dy-dy*b.dx)>0.001)continue;
@@ -116,7 +126,11 @@ export function inspectPairContinuity(metrics,snapshot){
   if(!p.id||terminals.has(p.id))throw Error('Missing or duplicate terminal '+p.id);
   terminals.set(p.id,{ref:c.ref,pad:p.id,number:p.number,net:p.net,x:p.x,y:p.y});
  }
- const opens=drc.findings.filter(f=>f.errorType==='Connection Error');
+ // Newer editors also report an individual open pad in obj1. Only
+ // connectivity findings can mark a leg open, even when a spacing
+ // finding references the same terminal.
+ const opens=drc.findings.filter(f=>['Connection Error','No Connection'].includes(f.errorType))
+  .map(f=>({net:f.net,objs:[...new Set([...(Array.isArray(f.objs)?f.objs:[]),f.obj1,f.obj2].filter(Boolean))]}));
  const unknown=opens.filter(f=>!f.net&&!f.objs?.some(id=>terminals.get(id)?.net));
  return metrics.map(({name,p,n,deltaMil,viaCount})=>{
   if(!p||!n||p===n)throw Error('Invalid pair '+name);

@@ -1,6 +1,16 @@
 import {execFileSync} from 'node:child_process';
 import {readRecords} from './source_transaction.mjs';
 
+export function currentLibraryRecords(chunk){
+  const active=new Map();
+  for(const line of chunk.split('\n').filter(Boolean)){
+    const h=JSON.parse(line.split('||',1)[0]),key=JSON.stringify([h.type,h.id]);
+    if(line.endsWith('|||')){if(!h.id)throw Error('Unbound tombstone');active.delete(key);}
+    else active.set(key,line);
+  }
+  return readRecords([...active.values()].join('\n'));
+}
+
 export function projectLibrary(file){
   const entries=execFileSync('unzip',['-Z1',file],{encoding:'utf8'}).split('\n').filter(e=>e.endsWith('.epru'));
   if(entries.length!==1||!/^[-\p{L}\p{N} ._]+\.epru$/u.test(entries[0]))throw Error('Expected one native library archive');
@@ -11,7 +21,7 @@ export function projectLibrary(file){
     const header=JSON.parse(chunk.split('\n',1)[0].split('||')[1].replace(/\|$/,''));
     if(!['DEVICE','SYMBOL','FOOTPRINT'].includes(header.docType))continue;
     if(!header.uuid||docs.has(header.uuid))throw Error('Invalid project library identity');
-    const records=readRecords(chunk);
+    const records=currentLibraryRecords(chunk);
     docs.set(header.uuid,{type:header.docType,meta:records.find(r=>r.head.type==='META')?.atom,
       pads:records.filter(r=>r.head.type==='PAD').map(r=>r.atom.num)});
   }

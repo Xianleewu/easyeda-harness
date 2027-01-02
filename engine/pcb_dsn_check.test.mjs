@@ -38,3 +38,22 @@ test('measured pad centers preserve precision without widening tolerance for qua
  s.components[0].pads[0].x=-9;
  assert.ok(verifyPcbDsn(native,s).deviations.some(d=>d.kind==='dsn-unproven-pad-center'));
 });
+test('back placements require a matching bottom component and reflected local pin offsets',()=>{
+ const native=text.replace('flat 0 0 front 0','flat 100 100 back 0').replace('a 90 100','a 10 0').replace('b 110 100','b -10 0');
+ const s=structuredClone(snapshot);
+ Object.assign(s.components[0],{ref:'flat',layer:2,rotation:180});
+ assert.equal(verifyPcbDsn(native,s).pass,true);
+ assert.equal(verifyPcbDsn(native.replace('a 10 0','a 12 0'),s).pass,false);
+ s.components[0].layer=1;
+ assert.throws(()=>verifyPcbDsn(native,s),/Unsupported/);
+});
+test('offset polygon needs both measured extents and a matching named pin',()=>{
+ const native=text.replace('(padstack stack)','(padstack stack (shape (polygon Top 0 -2 -2 7 -2 7 1 -2 1)))');
+ const s=structuredClone(snapshot),p=s.components[0].pads[0];
+ s.components[0].ref='flat';p.number='a';p.bbox={minX:-12,maxX:-3,minY:-2,maxY:1};
+ assert.equal(verifyPcbDsn(native,s).pass,true);
+ const changed=()=>verifyPcbDsn(native,s).deviations.some(d=>d.kind==='dsn-unproven-pad-center');
+ p.number='c';assert.ok(changed());p.number='a';
+ p.bbox.maxY+=.03;assert.ok(changed());p.bbox.maxY=1;
+ p.x+=.06;assert.ok(changed());
+});

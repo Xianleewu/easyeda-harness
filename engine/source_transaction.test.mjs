@@ -167,3 +167,38 @@ test('empty hidden binding on reload resolves only from the unchanged matching p
   assert.equal(verifyPersistedSource(page('wrong'),page(''),'test-document').pass,false);
   assert.equal(verifyPersistedSource(page(uuid,uuid,true),page('',uuid,true),'test-document').pass,false);
 });
+
+test('online save relocates a unique hidden device UUID only to a blank cache',()=>{
+  const uuid='123456789abcdeff';
+  const page=(value,DeviceName=null,visible=false)=>[header,line('COMPONENT','a',{attrs:{DeviceName}}),
+    line('ATTR','b',{key:'Device',parentId:'a',value,valueVisible:visible})].join('|\n')+'|';
+  const cache=JSON.stringify({name:'',uuid,source:''});
+  const matches=(v,visible=false)=>verifyPersistedSource(page(uuid,null,visible),page('',v,visible),'test-document').pass;
+  assert.ok(matches(cache));
+  assert.ok(!matches(cache.replace('1234','9999')));
+  assert.ok(!matches(cache.replace('""','"new"')));
+  assert.ok(!matches(cache,true));
+});
+
+test('inactive switch default is conditional on a verified BOM-excluded UUID transfer',()=>{
+ const uuid='123456789abcdeff';
+ const page=(saved,flag,bom)=>[header,line('COMPONENT','a',{attrs:{
+  DeviceName:saved?JSON.stringify({name:'',uuid,source:''}):null,isSwitchClose:flag}}),
+  ...[['Device',saved?'':uuid],['Add into BOM',bom],['Supplier Part',''],['Convert to PCB','yes']].map(([key,value],i)=>line('ATTR','p'+i,{key,value,parentId:'a'}))].join('|\n')+'|';
+ const matches=(a,b,bom='no')=>verifyPersistedSource(page(false,a,bom),page(true,b,bom),'test-document').pass;
+ assert.ok(matches(false,undefined));assert.ok(matches(undefined,false));
+ assert.ok(!matches(false,undefined,'yes'));assert.ok(!matches(true,undefined));
+});
+test('hidden long UUID and inactive diode cache require unchanged identity and type',()=>{
+ const uid='0123456789abcdef'.repeat(2);
+ const doc=(value,on,pack='SOD-323')=>[header,
+  line('COMPONENT','a',{attrs:{DeviceName:JSON.stringify({name:'part',uuid:uid}),isSwitchClose:on}}),
+  line('ATTR','type',{key:'Description',value:'Diode Configuration: Single',parentId:'a'}),
+  line('ATTR','package',{key:'Supplier Footprint',value:pack,parentId:'a'}),
+  line('ATTR','dev',{parentId:'a',key:'Device',value})].join('|\n');
+ const check=(a,b)=>verifyPersistedSource(a,b,'test-document').pass;
+ assert.equal(check(doc(uid,false),doc('',undefined)),true);
+ assert.equal(check(doc(uid,false),doc('',true)),false);
+ assert.equal(check(doc('bad',false),doc('',false)),false);
+ assert.equal(check(doc(uid,false,'other'),doc('',undefined,'other')),false);
+});

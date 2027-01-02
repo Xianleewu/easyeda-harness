@@ -18,9 +18,16 @@ test('regionFromParts 围住器件且满足 aspect', () => {
 });
 
 test('listWindows fails closed when the configured MCP executable is missing', async t => {
+  const transport = process.env.EASYEDA_TRANSPORT;
+  const windowId = process.env.EASYEDA_WINDOW_ID;
+  delete process.env.EASYEDA_WINDOW_ID;
+  process.env.EASYEDA_TRANSPORT = 'desktop';
   const previous = process.env.EASYEDA_CLI;
   process.env.EASYEDA_CLI = '/missing/easyeda-harness/mcp';
   t.after(()=>{
+    if(windowId!==undefined) process.env.EASYEDA_WINDOW_ID=windowId;
+    if(transport===undefined) delete process.env.EASYEDA_TRANSPORT;
+    else process.env.EASYEDA_TRANSPORT=transport;
     if(previous===undefined) delete process.env.EASYEDA_CLI;
     else process.env.EASYEDA_CLI=previous;
   });

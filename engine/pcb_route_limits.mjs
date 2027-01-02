@@ -5,6 +5,61 @@ export function routeLines(records){
   id,net:a.netName,width:a.width,layer:a.layerId,x:a.startX,y:a.startY,X:a.endX,Y:a.endY,...(type==='ARC'?{angle:a.angle}:{})
  }));
 }
+// The manufacturing stack may require a larger gap than the active
+// editor profile. Measure actual outer track edges on both surfaces.
+export function outerTrackClearance(lines,minimum){
+ if(!Array.isArray(lines)||!Number.isFinite(minimum)||minimum<=0)throw Error('Missing outer copper constraints');
+ const issues=[];
+ const dist=(x,y,t)=>{
+  const u=t.X-t.x,v=t.Y-t.y;
+  const s=Math.min(1,Math.max(0,((x-t.x)*u+(y-t.y)*v)/(u*u+v*v||1)));
+  return Math.hypot(x-t.x-s*u,y-t.y-s*v);
+ };
+ const side=(a,b)=>Math.sign((a.X-a.x)*(b.y-a.y)-(a.Y-a.y)*(b.x-a.x))*
+  Math.sign((a.X-a.x)*(b.Y-a.y)-(a.Y-a.y)*(b.X-a.x));
+ for(const [i,a]of lines.entries()){
+  if(![1,2].includes(a.layer))continue;
+  if(a.angle||![a.x,a.y,a.X,a.Y,a.width].every(Number.isFinite)||a.width<=0)
+   throw Error('Require straight outer tracks '+a.id);
+  for(let j=0;j<i;j++){
+   const b=lines[j];
+   if(a.layer!==b.layer||a.net===b.net)continue;
+   const center=side(a,b)<0&&side(b,a)<0?0:Math.min(dist(a.x,a.y,b),dist(a.X,a.Y,b),dist(b.x,b.y,a),dist(b.X,b.Y,a));
+   const gap=center-(a.width+b.width)/2;
+   if(gap<minimum-1e-6)issues.push({kind:'outer-track-clearance',minimum,gap,a,b});
+  }
+ }
+ return issues;
+}
+// A budget for one layer alone misses a detour on the opposite face.
+// Local nets must use tracks on their declared surface, without vias or fills.
+export function measureLocalRoutes({routeLines,viaDrills,fills},limits){
+ if(!Array.isArray(limits)||!limits.length||!Array.isArray(routeLines)||!Array.isArray(viaDrills)||!Array.isArray(fills))
+  throw Error('Local routes require limits and complete track, via and fill evidence');
+ const issues=[],measurements=[],seen=new Set();
+ for(const via of viaDrills){
+  if(typeof via.net!=='string'||!via.net.trim())issues.push({kind:'unknown-via-net',via});
+ }
+ for(const {net,layer,maxLengthMm} of limits){
+  if(typeof net!=='string'||!net.trim()||seen.has(net)||![1,2].includes(layer)||!Number.isFinite(maxLengthMm)||maxLengthMm<=0)
+   throw Error('Invalid or duplicate local route budget');
+  seen.add(net);
+  const tracks=routeLines.filter(t=>t.net===net);
+  const vias=viaDrills.filter(v=>v.net===net);
+  const solids=fills.filter(f=>f.netName===net);
+  const offLayer=tracks.filter(t=>t.layer!==layer);
+  const lengthMm=tracks.reduce((sum,t)=>{
+   const length=trackLength(t);
+   if(!Number.isFinite(length)||length<=0)throw Error('Invalid local track '+t.id);
+   return sum+length*.0254;
+  },0);
+  const measure={net,layer,lengthMm,maxLengthMm,viaCount:vias.length,offLayerCount:offLayer.length,fillCount:solids.length};
+  measurements.push(measure);
+  if(!tracks.length||offLayer.length||vias.length||solids.length||lengthMm>maxLengthMm+.0001)
+   issues.push({kind:tracks.length?'local-route-excursion':'missing-local-route',...measure,tracks,offLayer,vias,solids});
+ }
+ return {issues,measurements};
+}
 export function checkRouteLimits(lines,limits){
  const issues=[];
  for(const {net,layer,maxBends,maxLengthMm,monotone=false} of limits){
@@ -135,6 +190,37 @@ function closestProjection(a,b){
  return [foot(a.x,a.y,b),foot(a.X,a.Y,b),foot(b.x,b.y,a),foot(b.X,b.Y,a)].sort((p,q)=>p.distance-q.distance)[0];
 }
 
+// Offline comparison only. Do not add planned tracks to the editor snapshot
+// or count them as routed. Report the midpoint of the nearest centreline pair.
+export function reviewRouteReservations(lines,reserved,minimumMil){
+ if(![lines,reserved].every(a=>Array.isArray(a)&&a.length)||!Number.isFinite(minimumMil)||minimumMil<=0)
+  throw Error('Require actual and reserved tracks and their spacing');
+ for(const group of [lines,reserved]){
+  const seen=new Set();
+  for(const t of group){
+   if(!t||typeof t.id!=='string'||!t.id.trim()||seen.has(t.id)||typeof t.net!=='string'||!t.net.trim()||
+      ![1,2].includes(t.layer)||t.angle!=null&&t.angle!==0||
+      ![t.width,t.x,t.y,t.X,t.Y].every(Number.isFinite)||t.width<=0||t.x===t.X&&t.y===t.Y)
+    throw Error('Invalid straight track for reservation review '+t?.id);
+   seen.add(t.id);
+  }
+ }
+ const issues=[],nearest=[];
+ for(const b of reserved){
+  let best=null;
+  for(const a of lines){
+   if(a.layer!==b.layer||a.net===b.net)continue;
+   const {distance,x,y}=closestProjection(a,b);
+   const gapMil=distance-(a.width+b.width)/2;
+   const evidence={reserved:b.id,net:b.net,layer:b.layer,track:a.id,otherNet:a.net,x,y,gapMil,minimumMil};
+   if(!best||gapMil<best.gapMil)best=evidence;
+   if(gapMil<minimumMil-1e-6)issues.push({kind:'reserved-track-clearance',...evidence});
+  }
+  nearest.push(best??{reserved:b.id,net:b.net,layer:b.layer,track:null});
+ }
+ return {issues,nearest};
+}
+
 export function checkReferenceCrossings(lines,rules){
  if(!Array.isArray(rules))throw Error('Invalid reference crossing rules');
  const issues=[];
@@ -181,3 +267,57 @@ export function checkWidthClasses(lines,rules){
  return issues;
 }
 import {trackLength} from './pcb_arcs.mjs';
+
+// Verify two dedicated single-layer sense leads on a two-terminal shunt.
+// A shared net name alone cannot distinguish force copper from a sense tap.
+export function checkSensePairs(snapshot,rules){
+ const findings=[];
+ if(!Array.isArray(rules)||!rules.length)throw Error('Missing sense pair');
+ const {components,routeLines,viaDrills,fills}=snapshot;
+ const pad=(ref,n)=>components.filter(c=>c.ref===ref).flatMap(c=>c.pads).filter(p=>p.number===n);
+ for(const {source,receiver,layer,lanes} of rules){
+  if(!source||!receiver||source===receiver||![1,2].includes(layer)||lanes?.length!==2||
+     ['from','to','net'].some(k=>new Set(lanes.map(p=>p[k])).size!==2))throw Error('Invalid sense pair');
+  for(const {from,to,net,maxLengthMm} of lanes){
+   const fail=(kind,extra={})=>findings.push({kind,source,from,receiver,to,net,layer,...extra});
+   const u=pad(source,from),v=pad(receiver,to);
+   if(!net||!Number.isFinite(maxLengthMm)||maxLengthMm<=0)throw Error('Missing sense limit');
+   if(u.length!==1||v.length!==1||[u[0],v[0]].some(p=>p.net!==net||p.layer!==layer||!p.bbox)){
+    fail('sense-pad-binding');continue;
+   }
+   const start=u[0],end=v[0],lines=routeLines.filter(t=>t.net===net&&t.layer===layer);
+   const contains=(p,x,y)=>p.bbox.minX<x&&p.bbox.maxX>x&&p.bbox.minY<y&&p.bbox.maxY>y;
+   const chain=[];
+   let at=null;
+   while(chain.length<=lines.length){
+    const next=lines.filter(t=>!chain.includes(t)&&[ [t.x,t.y],[t.X,t.Y] ].some(([x,y])=>
+     at?at[0]===x&&at[1]===y:contains(end,x,y)));
+    if(next.length!==1){fail('missing-or-branched-sense',{at:at??[end.x,end.y],tracks:next.map(t=>t.id)});break;}
+    const t=next[0];
+    chain.push(t);
+    at=(at?at[0]===t.x&&at[1]===t.y:contains(end,t.x,t.y))?[t.X,t.Y]:[t.x,t.y];
+    if(contains(start,...at))break;
+   }
+   const lengthMm=chain.reduce((s,t)=>s+Math.hypot(t.x-t.X,t.y-t.Y)*.0254,0);
+   if(lengthMm>maxLengthMm)fail('long-sense-lead',{lengthMm,maxLengthMm});
+   const obstruction=(kind,id,bbox)=>{
+    for(const t of chain)if(intersectsBody(t,bbox)){
+     fail(kind,{id,track:t.id,at:[t.x,t.y,t.X,t.Y]});break;
+    }
+   };
+   for(const f of fills.filter(f=>f.netName===net&&f.layerId===layer)){
+    const [shape,x,y,w,h,angle]=f.path[0];
+    if(shape!=='R'||angle||f.path.length!==1)fail('unknown-force-geometry',{id:f.id});
+    else obstruction('sense-on-force-copper',f.id,{minX:x,minY:y-h,maxX:x+w,maxY:y});
+   }
+   for(const {x,y,outer,id} of viaDrills)obstruction('via-on-sense',id,{minX:x-outer/2,minY:y-outer/2,maxX:x+outer/2,maxY:y+outer/2});
+   for(const p of components.flatMap(c=>c.pads))if(p!==start&&p!==end&&p.layer===layer&&p.net===net)
+    obstruction('shared-sense-pad',p.id,p.bbox);
+   for(const t of lines)if(!chain.includes(t)){
+    const hits=outerTrackClearance([...chain,{...t,net:null}],1e-6);
+    if(hits.length)fail('shared-sense-track',{id:t.id});
+   }
+  }
+ }
+ return findings;
+}

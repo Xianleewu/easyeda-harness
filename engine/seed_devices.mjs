@@ -14,8 +14,11 @@ function componentAttributes(source,componentId){
     .map(r=>[r.atom.key,r.atom.value]));
 }
 
-function withoutComponentRoots(source,rootIds){
+export function withoutComponentRoots(source,rootIds,pinOwners={}){
   const records=readRecords(source),removed=new Set(rootIds);
+  // Native symbol replacement also deletes pin-level NoConnect attributes.
+  for(const {head,atom} of records)if(head.type==='ATTR'&&atom.key==='NO_CONNECT'&&
+    rootIds.has(pinOwners[atom.parentId])&&atom.parentId.startsWith(pinOwners[atom.parentId]+'-'))removed.add(head.id);
   let changed=true;
   while(changed){
     changed=false;
@@ -84,6 +87,64 @@ export function auditSeededCatalogBindings(source,created,resolved,library){
   return {pass:findings.length===0,findings,bindings};
 }
 
+// Native placement splits bus segments at existing branch endpoints. Compare
+// coverage with multiplicity per wire group, axis, style and fixed coordinate.
+export function verifySeedContext(before,after,uuid){
+ const proof=verifyPersistedSource(before,after,uuid);
+ if(proof.pass)return proof;
+ const project=source=>{
+  const events=new Map(),rest=[];
+  for(const r of readRecords(source)){
+   const {startX:x,startY:y,endX:X,endY:Y,...props}=r.atom;
+   if(r.head.type!=='LINE'||!props.lineGroup||props.locked||![x,y,X,Y].every(Number.isFinite)||(x===X)===(y===Y)){
+    rest.push(r.raw);continue;
+   }
+   const axis=x===X?'v':'h',a=x===X?y:x,b=x===X?Y:X;
+   for(const [at,delta] of [[Math.min(a,b),1],[Math.max(a,b),-1]]){
+    const key=JSON.stringify([Object.entries(props).sort(),axis,axis==='v'?x:y,at]);
+    events.set(key,(events.get(key)||0)+delta);
+   }
+  }
+  return {events:JSON.stringify([...events].filter(([,n])=>n).sort()),other:rest.join('\n')};
+ };
+ const a=project(before),b=project(after);
+ if(a.events!==b.events)return proof;
+ const nonLines=verifyPersistedSource(a.other,b.other,uuid);
+ return nonLines.pass?{...nonLines,normalized:proof.findings}:proof;
+}
+
+export function verifySeedRestore(before,actual,uuid,removed){
+  const rows=readRecords(before);
+  for(const r of rows)if(r.head.type==='COMPONENT'&&removed.has(r.head.id)&&r.atom.attrs?.isSwitchClose===false){
+    const attr=k=>rows.find(a=>a.atom.parentId===r.head.id&&a.atom.key===k)?.atom.value;
+    if(!/^(?:R|L)[A-Z]*\d+$/i.test(attr('Designator'))&&!['降压型','Buck'].includes(attr('Function')))continue;
+    const current=readRecords(actual).find(a=>a.head.id===r.head.id);
+    if(current?.atom.attrs&&!Object.hasOwn(current.atom.attrs,'isSwitchClose')){
+      delete r.atom.attrs.isSwitchClose;
+      r.raw=JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)+'|';
+    }
+  }
+  return verifyPersistedSource(rows.map(r=>r.raw).join('\n'),actual,uuid);
+}
+// A failed legacy replacement can rehydrate hidden catalog metadata on
+// rollback. This check authorizes restoring the original only, never acceptance.
+export function seedRestoreResidue(original,current,documentUuid,ids){
+  const expected=readRecords(original),rows=readRecords(current);
+  const before=new Map(expected.map(r=>[r.head.id,r])),parents=new Set(ids);
+  const normalized=[];
+  for(const r of rows){
+    const base=before.get(r.head.id);
+    if(!base&&r.head.type==='ATTR'&&parents.has(r.atom.parentId)&&!r.atom.keyVisible&&!r.atom.valueVisible&&
+      !['Symbol','Device','NET','NO_CONNECT','Unique ID','Designator'].includes(r.atom.key))continue;
+    if(base&&r.head.type==='COMPONENT'&&parents.has(r.head.id)&&r.atom.attrs?.DeviceName===base.atom.attrs?.DeviceName&&
+       base.atom.attrs?.isSwitchClose===false&&!Object.hasOwn(r.atom.attrs,'isSwitchClose'))r.atom.attrs.isSwitchClose=false;
+    if(base&&r.head.type==='ATTR'&&parents.has(r.atom.parentId)&&r.atom.key==='Device'&&r.atom.value===''&&
+       !r.atom.keyVisible&&!r.atom.valueVisible&&base.atom.value&&
+       JSON.parse(before.get(r.atom.parentId).atom.attrs.DeviceName)?.uuid===base.atom.value)r.atom.value=base.atom.value;
+    normalized.push(JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)+'|');
+  }
+  return verifyPersistedSource(original,normalized.join('\n'),documentUuid).pass;
+}
 export function verifySeedReconciliationState(expectedSource,currentSource,documentUuid,createdIds=[]){
   const verification=verifyPersistedSource(expectedSource,currentSource,documentUuid);
   if(verification.pass)return verification;
@@ -103,6 +164,11 @@ export function verifySeedReconciliationState(expectedSource,currentSource,docum
 }
 
 // Add catalog primitives only. Connections and final annotations remain source transactions.
+export function seedGuard(documentUuid,projectUuid) {
+  if(!documentUuid||!projectUuid)throw Error('Seed requires both project and document identity');
+  return `const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==${JSON.stringify(documentUuid)}||d.documentType!==1||d.parentProjectUuid!==${JSON.stringify(projectUuid)})throw Error('Seed document changed');`;
+}
+
 export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receiptPath,contextPath}={}) {
   const manifest=JSON.parse(fs.readFileSync(manifestFile,'utf8'));
   if(!Array.isArray(manifest.parts)||!manifest.parts.length)throw Error('No devices to seed');
@@ -115,12 +181,16 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
   const seen=new Set();
   for(const p of manifest.parts){
     if(!p.key||seen.has(p.key)||!p.deviceUuid||!p.libraryUuid||!p.mpn||!p.supplierId||![p.x,p.y,p.rotation].every(Number.isFinite))throw Error('Incomplete seed manifest');
-    if(p.replaceId!=null&&!/^[0-9a-f]{16}$/i.test(p.replaceId))throw Error('Invalid seed replacement ID: '+p.key);
+    if(p.mirror!==undefined&&typeof p.mirror!=='boolean')throw Error('Invalid seed mirror flag: '+p.key);
+    if(p.replaceId!=null&&!/^(?:[0-9a-f]{16}|e[0-9]+)$/i.test(p.replaceId))throw Error('Invalid seed replacement ID: '+p.key);
     seen.add(p.key);
   }
   const prefix=path.join(outDir,'seed-'+new Date().toISOString().replace(/[:.]/g,'-'));
   const invoke=async code=>(await executeCode(code,{timeoutMs:60000,writeContext:'catalog-seed'})).result;
-  const guard=`const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==${JSON.stringify(documentUuid)}||d.documentType!==1)throw Error('Seed document changed');`;
+  const bound=JSON.parse(fs.readFileSync(contextPath,'utf8')).document;
+  if(bound?.uuid!==documentUuid||[process.env.EASYEDA_PROJECT_UUID,manifest.projectUuid].some(id=>id&&id!==bound.parentProjectUuid))
+    throw Error('Seed project or page mismatch');
+  const guard=seedGuard(documentUuid,bound.parentProjectUuid);
   const source=()=>invoke(guard+'return await eda.sys_FileManager.getDocumentSource();');
   if(priorReceipt){
     const originalFile=priorReceipt.prefix+'-before.txt',failedFile=priorReceipt.prefix+'-after.txt';
@@ -129,8 +199,14 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
     loadAndVerifyWorkflowReceipt({receiptPath,contextPath,tokenEvidencePath:process.env.EASYEDA_TOKEN_EVIDENCE,
       repo,documentUuid,source:current});
     const createdIds=(priorReceipt.created||[]).map(item=>item?.component?.primitiveId).filter(Boolean);
+    const originalState=verifySeedRestore(original,current,documentUuid,new Set(manifest.parts.map(p=>p.replaceId).filter(Boolean)));
+    if(originalState.pass){
+      fs.writeFileSync(receipt,JSON.stringify({...priorReceipt,status:'reconciled-rolled-back',verification:originalState},null,2));
+      console.log(JSON.stringify({reconciled:true,receipt,verification:true}));
+      return {reconciled:true,verification:originalState};
+    }
     const failedState=verifySeedReconciliationState(failed,current,documentUuid,createdIds);
-    if(!failedState.pass)throw Error('Seed reconciliation refused: live source differs from recorded failed candidate');
+    if(!failedState.pass&&!seedRestoreResidue(original,current,documentUuid,manifest.parts.map(p=>p.replaceId).filter(Boolean)))throw Error('Seed reconciliation refused: live source differs from recorded failed candidate');
     const closeAndOpen=async()=>{
       const tab=await invoke(guard+'return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).tabId;');
       if(!tab||await invoke(guard+'return await eda.dmt_EditorControl.closeDocument('+JSON.stringify(tab)+');')!==true)
@@ -201,7 +277,7 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
         mutated=true;
       }
       const device=verifiedSeedPlacement(devices[i],p);
-      const c=await invoke(guard+'const p='+JSON.stringify(p)+';const device='+JSON.stringify(device)+';const c=await eda.sch_PrimitiveComponent.create(device,p.x,p.y,undefined,p.rotation,false,true,true);if(!c)throw Error("Device placement returned empty");const id=c.primitiveId||(c.getState_PrimitiveId&&c.getState_PrimitiveId());if(!id)throw Error("Missing created primitive ID");if(!await eda.sch_PrimitiveComponent.modify(id,{designator:p.key}))throw Error("Device designator update failed: "+p.key);const fresh=await eda.sch_PrimitiveComponent.get(id);const designator=fresh?.designator||(fresh?.getState_Designator&&fresh.getState_Designator());if(designator!==p.key)throw Error("Device designator readback mismatch: "+p.key+" != "+designator);return {primitiveId:id,designator};');
+      const c=await invoke(guard+'const p='+JSON.stringify(p)+';const device='+JSON.stringify(device)+';const c=await eda.sch_PrimitiveComponent.create(device,p.x,p.y,undefined,p.rotation,p.mirror===true,true,true);if(!c)throw Error("Device placement returned empty");const id=c.primitiveId||(c.getState_PrimitiveId&&c.getState_PrimitiveId());if(!id)throw Error("Missing created primitive ID");if(!await eda.sch_PrimitiveComponent.modify(id,{designator:p.key}))throw Error("Device designator update failed: "+p.key);const fresh=await eda.sch_PrimitiveComponent.get(id);const designator=fresh?.designator||(fresh?.getState_Designator&&fresh.getState_Designator());if(designator!==p.key)throw Error("Device designator readback mismatch: "+p.key+" != "+designator);return {primitiveId:id,designator};');
       mutated=true;
       if(!c.primitiveId)throw Error('Missing created primitive ID');
       created.push({key:p.key,part:p,component:c});
@@ -214,9 +290,10 @@ export async function seedDevices(manifestFile,documentUuid,outDir,{repo,receipt
     const after=await source();fs.writeFileSync(prefix+'-after.txt',after);
     const ids=new Set(created.map(c=>c.component.primitiveId));
     const replacementIds=new Set(manifest.parts.map(p=>p.replaceId).filter(Boolean));
-    const expectedStable=withoutComponentRoots(before,replacementIds);
+    const expectedStable=withoutComponentRoots(before,replacementIds,
+      replacementIds.size?JSON.parse(fs.readFileSync(path.join(outDir,'pin-owners.json'),'utf8')):{});
     const actualStable=withoutComponentRoots(after,ids);
-    const unchanged=verifyPersistedSource(expectedStable,actualStable,documentUuid);
+    const unchanged=verifySeedContext(expectedStable,actualStable,documentUuid);
     let library;
     if(readRecords(after).some(r=>ids.has(r.atom.parentId)&&r.atom.key==='Footprint'&&r.atom.value===null)){
       const file=prefix+'-saved.epro2';

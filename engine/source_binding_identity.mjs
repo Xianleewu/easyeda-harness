@@ -7,6 +7,6 @@ export function componentBinding(parent,field){
  if(!raw||field.value!=='')return field.value;
  let entry;
  try{entry=JSON.parse(raw)}catch{return field.value}
- if(!/^[a-f0-9]{16}$/i.test(entry?.uuid)||typeof entry.name!=='string'||!entry.name.trim())return field.value;
+ if(!/^(?:[a-f0-9]{16}){1,2}$/i.test(entry?.uuid)||typeof entry.name!=='string'||!entry.name.trim())return field.value;
  return entry.uuid;
 }

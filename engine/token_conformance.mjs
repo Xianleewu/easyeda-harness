@@ -107,6 +107,22 @@ export function checkNoThru(model) {
 	const componentExamples = (c.raw.wireThruComp || []).slice(0, 8);
 	const pinExamples = (c.raw.wireThruPin || []).slice(0, 8);
 	const terminalFindings=[...flagTerminalWireFindings(model),...pinShaftWireFindings(model)];
+	// The shaft ends at the symbol boundary. Reserve the drawn body too,
+	// including the bars of a ground symbol beyond its terminal shaft.
+	for(const f of model.netflags||[]){
+		if(f.kind==='sig'||!f.bbox||!f.id)continue;
+		const {minX,maxX,minY,maxY}=f.bbox;
+		for(const w of model.wires||[])for(let i=0;i+3<(w.line||[]).length;i+=2){
+			const segment=w.line.slice(i,i+4),[x,y,u,v]=segment;
+			if((x===u&&y===v)||(x!==u&&y!==v))continue;
+			const left=Math.max(minX,Math.min(x,u)),right=Math.min(maxX,Math.max(x,u));
+			const bottom=Math.max(minY,Math.min(y,v)),top=Math.min(maxY,Math.max(y,v));
+			if(x===u ? x>minX&&x<maxX&&top>bottom : y>minY&&y<maxY&&right>left)
+				terminalFindings.push({kind:'wire-through-flag-body',id:f.id,net:f.net,wireId:w.id,
+					wireNet:w.net,segment,at:[(left+right)/2,(top+bottom)/2],bbox:f.bbox,
+					required:'move the flag body clear of the wire'});
+		}
+	}
 	return res('T-NOTHRU', [...(c.thru ? [{
 		kind: 'wire-through-object',
 		n: c.thru,
@@ -622,8 +638,17 @@ function checkConnectorTopology({components,nets,profiles,topologyProfiles,requi
 	return {deviations:dev,profiles:declared.length,coveredConnectors:covered.size,relations:declared.reduce((n,p)=>n+(Array.isArray(p?.relations)?p.relations.length:0),0)};
 }
 
+// Some generators allocate a two-letter prefix to a capacitor bank.
+// Require both measured pins and a capacitance plus chip package.
+export function isCapacitorBankPart(c){
+ const values=Object.fromEntries((c.attrs||[]).map(a=>[a.key,a.value]));
+ return /^CN\d+$/i.test(c.designator)&&c.pins?.length===2&&new Set(c.pins.map(p=>p.num)).size===2&&
+  /^(?:0201|0402|0603|0805|1206|1210)$/.test(values['Supplier Footprint'])&&
+  /^\d+(?:\.\d+)?\s*[pnuµμ]F$/i.test(values.Value)&&
+  /^=\{Value\}$/.test(values.Name)&&c.pins.every(p=>['1','2'].includes(p.num)&&p.name===p.num);
+}
 export function checkConnectorPinSemantics(model, { nets, profiles, footprintProfiles, topologyProfiles, requireEvidence = false, requireLiveFootprintEvidence = false, requireTopologyEvidence = false } = {}) {
-	const components = (model.components || []).filter(c => /^(J|P|CN|CON)\d/i.test(String(c.designator || '')));
+	const components = (model.components || []).filter(c => /^(J|P|CN|CON)\d/i.test(String(c.designator || ''))&&!isCapacitorBankPart(c));
 	const declared = Array.isArray(profiles) ? profiles : [];
 	const byRef = new Map(declared.map(p => [String(p?.ref || ''), p]));
 	const footprints = new Map((Array.isArray(footprintProfiles)?footprintProfiles:[]).map(p=>[String(p?.ref||''),p]));
@@ -737,15 +762,22 @@ export function checkFunctionalTopology(model, { nets, profiles, requireEvidence
 				if(!semanticValueMatches(actual,expected))dev.push({kind:'functional-attribute-mismatch',id,ref,attribute:key,got:actual,expect:expected});
 			}
 			for(const [key,range] of Object.entries(spec?.attributeRanges||{})){
-				const actual=componentAttribute(component,key),match=actual.trim().match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([^\d\s]*)$/);
+				const actual=componentAttribute(component,key);
+				const symmetric=range?.symmetric===true;
+				const match=symmetric
+					?actual.trim().match(/^±\s*((?:\d+(?:\.\d*)?|\.\d+))\s*([^\d\s]+)$/)
+					:actual.trim().match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([^\d\s]*)$/);
+				const location={id,ref,primitiveId:component.id,x:component.x,y:component.y,attribute:key};
 				const value=match?Number(match[1]):NaN,unit=match?.[2]||'';
 				const valid=range&&typeof range==='object'&&(Number.isFinite(range.min)||Number.isFinite(range.max))&&
+					(!Object.hasOwn(range,'symmetric')||typeof range.symmetric==='boolean')&&
+					(!symmetric||(Number.isFinite(range.max)&&range.max>=0&&(range.min??0)>=0))&&
 					(range.min==null||Number.isFinite(range.min))&&(range.max==null||Number.isFinite(range.max))&&
 					(range.min==null||range.max==null||range.min<=range.max);
 				if(!valid||!Number.isFinite(value)||unit!==String(range?.unit||''))
-					dev.push({kind:'functional-attribute-range-evidence-invalid',id,ref,attribute:key,got:actual,expect:range});
+					dev.push({kind:'functional-attribute-range-evidence-invalid',...location,got:actual,expect:range});
 				else if((range.min!=null&&value<range.min)||(range.max!=null&&value>range.max))
-					dev.push({kind:'functional-attribute-out-of-range',id,ref,attribute:key,got:value,expect:range,unit});
+					dev.push({kind:'functional-attribute-out-of-range',...location,got:value,expect:range,unit});
 			}
 			const livePins=new Map((component.pins||[]).map(pin=>[String(pin.num),pin]));
 			for(const [number,pinSpec] of Object.entries(spec?.pins||{})){
@@ -1303,7 +1335,7 @@ export function checkAdjacency(model, opts = {}) {
 	if (!nets) return opts.requireEvidence
 		? res('T-ADJACENCY', [{ kind: 'missing-authoritative-netlist' }], { skipped: 'no-netlist', evidenceRequired: true })
 		: res('T-ADJACENCY', [], { skipped: 'no-netlist', evidenceRequired: false });
-	const TH = opts.adjacency || tokenById('T-ADJACENCY').value;
+	const TH = { ...tokenById('T-ADJACENCY').value, ...opts.adjacency };
 	const key = (x, y) => `${Math.round(x)},${Math.round(y)}`;
 	const par = new Map();
 	const add = a => { if (!par.has(a)) par.set(a, a); return a; };

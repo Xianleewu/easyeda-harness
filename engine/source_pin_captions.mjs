@@ -154,7 +154,17 @@ export function planMarkerClearance(records,{model,owner,pinOwners,cellRegions,e
 // its identity until the new page attribute is materialized on reload.
 export function projectPinCaptions(before,after,parts){
  const index=new Map();
- for(const c of parts.values())for(const p of c.pins)if(p.id)index.set(p.id,{c,p});
+ // A newly marked pin and its caption can be repaired in one transaction.
+ // Inspect the candidate marker against the measured, unmoved label donor.
+ const states=new Map();
+ for(const {head,atom:a} of after.records)if(head.type==='ATTR'&&a.key==='NO_CONNECT'){
+  if(states.has(a.parentId))throw Error('Duplicate marker state: '+a.parentId);
+  states.set(a.parentId,String(a.value).toLowerCase()==='yes');
+ }
+ for(const original of parts.values()){
+  const c={...original,pins:original.pins.map(p=>states.has(p.id)?{...p,noConnected:states.get(p.id)}:p)};
+  for(const p of c.pins)if(p.id)index.set(p.id,{c,p});
+ }
  const changes=new Map();
  for(const row of after.records){
   if(row.head.type!=='ATTR'||row.atom.key!==key)continue;
