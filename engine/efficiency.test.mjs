@@ -120,3 +120,13 @@ test('brief payload metrics count successful pages without turning them into liv
   assert.equal(result.checks.total,0);
   assert.ok(result.hints.some(h=>h.includes('--ref')));
 });
+
+test('an adjacent read is a batching hint, while unresolved native observations require inspection',()=>{
+  const reads=[0,100,300,12000].map(start=>row('read'+start,{start,command:'folder-readback',kind:'pcb',workspace:'one'}));
+  const r=summarize([...reads,row('route',{command:'api',exit:1,outcome:'route-timeout',
+    calls:{routeStatus:{count:5,ms:130},routeWait:{count:4,ms:16400}}})]);
+  assert.equal(r.closeReads,2);
+  assert.deepEqual(r.routing,{observations:1,polls:5,waitMs:16400,unresolved:1});
+  assert.match(r.hints.join(' '),/--bundle/);
+  assert.match(r.hints.join(' '),/--wait/);
+});

@@ -22,3 +22,18 @@ _*.js
 
 # subagent-driven 进度账本(scratch)
 .superpowers/
+
+# Private editor captures sometimes emitted at the checkout root
+/authoritative-netlist.json
+/complete_geometry.json
+/judge_report.json
+/live-footprints/
+/pcb-readback.json
+/pcb-netlist.json
+/pcb-snapshot.json
+/pcb-snapshot.source.txt
+/pcb-folder-context.json
+/pcb-batch.json
+/routing-experiment/
+/.easyeda-*-brief-v1.json
+/.folder-capture

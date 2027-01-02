@@ -134,3 +134,36 @@ test('the brief rejects missing metadata and a changed snapshot while retaining 
   publishBrief(dir,true);
   assert.throws(()=>readBrief(dir,args,{}),/unavailable/);
 });
+
+test('stage navigation keeps global counts, joins pin numbers and paginates native route evidence',t=>{
+  const schematic=evidence(t);
+  const pins=readBrief(schematic.dir,['--stage','schematic','--ref','part1','--pin','1','--pin','absent','--view','pads'],{});
+  assert.equal(pins.terminals.total,1);
+  assert.deepEqual(pins.missing.pins,[{ref:'part1',number:'absent'}]);
+  const {dir}=evidence(t,true);
+  const base=['--pcb','doc'];
+  const routing=readBrief(dir,[...base,'--stage','routing','--net','shared','--limit','1'],{});
+  assert.equal(routing.segments.nextOffset,1);
+  assert.equal(routing.state.drc.findings,1);
+  assert.equal(routing.drc.total,0);
+  const verify=readBrief(dir,[...base,'--stage','verify'],{});
+  assert.equal(verify.drc.total,1);
+  assert.equal(verify.findings.total,4);
+  assert.throws(()=>readBrief(dir,[...base,'--stage','schematic'],{}),/stage/);
+  assert.throws(()=>readBrief(dir,[...base,'--pad','1'],{}),/--ref/);
+});
+
+test('per-pad DRC links use unique object identities and never guess an ambiguous net',t=>{
+  const {context,snapshot}=evidence(t,true);
+  snapshot.components[0].pads[0].id='first';
+  snapshot.drc.findings=[{errorType:'No Connection',obj1:'first'}];
+  const opts={nets:new Set(['shared']),views:new Set(['nets','drc'])};
+  const found=buildBrief(context,snapshot,null,opts);
+  assert.equal(found.nets.items[0].open,1);
+  assert.equal(found.drc.items[0].links[0].ref,'part0');
+  snapshot.components[1].pads[1].id='first';
+  const uncertain=buildBrief(context,snapshot,null,opts);
+  assert.equal(uncertain.state.drc.open,1);
+  assert.equal(uncertain.drc.total,0);
+  assert.equal(uncertain.nets.items[0].open,0);
+});

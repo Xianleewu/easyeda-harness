@@ -263,3 +263,28 @@ node wf.mjs pcb-compile "$PLAN" --delta
 - `--delta` 在完整离线检查后对比每条规则的记录，`afterOnly` 是候选独有，`beforeOnly` 是基线独有，`retained` 为相同记录。位置或严重度变化可能同时出现在两侧。原理图在编译日志中输出一行 JSON，PCB 输出单个 JSON。`fullReport` 指向完整候选报告。绝不将预测当成持久化结果。
 
 [调研来源与回归方法](eda-agent-survey.md)
+
+<a id="folder-batch"></a>
+## 9. 按阶段取证与多单元编译
+
+先看 `node wf.mjs runbook --stage placement`。阶段可选 `schematic`、`placement`、`routing` 和 `verify`。`brief` 根据文档类型、布线证据和查询范围提示 `stage` 与 `next`。可用 `--stage` 调整视图。阶段提示不改变检查要求。
+
+下列命令按任务选用。第一条只适用于已明确选择的文件夹工程，先设置仓库外专用的 `EASYEDA_ARTIFACT_DIR`。在线任务继续使用指定云工程和 `wf check --pcb UUID`。两种完整取证都能查询。
+
+```bash
+node wf.mjs folder-readback "$SESSION" "$PCB_UUID" --pcb --bundle
+node wf.mjs brief --pcb "$PCB_UUID" --view nets --view drc
+node wf.mjs brief --pcb "$PCB_UUID" --ref "$REF" --pad "$NUMBER" --view pads
+node wf.mjs brief --pcb "$PCB_UUID" --net "$NET" --view tracks --view vias
+node wf.mjs batch "$PLAN" --pcb "$PCB_UUID"
+```
+
+- 完整文件夹回读自动发布 `briefDir`。同时需要网表时使用 `--bundle`，也可追加 `--policy "$POLICY"`。它在同一窗口内校验首尾源码、原生 DRC、器件、封装、引脚和焊盘网络。查看 `connectivity`、`failedRules` 和 `pcb-folder-context.json`。采集成功仍可能有未连或缺少布局策略。网名相同不能证明物理导通。单独导出不会生成新回执。
+- `--view` 可重复。原理图按 `--ref "$REF" --pin "$NUMBER" --view pads` 查引脚。按器件或引脚查走线和过孔时范围为关联网络。`drc` 展示原生记录，`links` 仅附加能唯一定位的对象。检查每组的 `nextOffset`，不可把筛选结果当作全板结论。旧文件夹可显式用 `brief --pcb UUID --archive` 只读复核，要求原始回读、源码和重建快照完全一致。重建有差异时保留原始证据，不生成新绑定。
+- `batch` 接受正常布局计划。`cells` 中每个单元有唯一 `id`，`placements` 首项用 `ref` 和 `at` 定锚，后续用 `offset` 或 `to`、`side` 和 `gapMil` 关联同单元的先前器件。每个器件恰好分配一次。编译一次，联合检查全板，`pcb-batch.json` 提供单元边界、成员、跨单元问题及无法归属的全板问题。跨单元问题可能出现多次，汇总以 `fullReport` 和 `afterOnly` 为准。失败后勿复用上一份候选。通过后仍须按原流程为同一计划做在线预检和事务提交。
+
+### 恢复原生布线观察
+
+只用于明确授权的一次性 `RouteSandbox-*` 文件夹。原生布线事务启动后自动观察同一任务。轮询间隔由 1.5 秒增长到 10 秒，默认预算 1800 秒，`--timeout` 接受 1 到 86400 秒，进行中的 CLI 调用可以超过预算。超时不取消后台任务。中断后在原取证目录运行 `node wf.mjs inspect --route-sandbox "$SESSION" --wait --timeout 1800`。该命令只观察和回读。终态日志和失败线对保存在 `routing-experiment/`，`monitor.json` 记录最近一次观察。超时、失联、失败和部分完成均返回非零。不要重发原操作。
+
+完成后查看返回的 `briefDir`、`route-report.json` 和 `copper-audit.json`。恢复时单独保存结果。旧任务缺少计划绑定时 `planBound` 为假，复查只用通用策略。若原计划要求重铺铜，`rebuildVerified` 为假时须单独核实。恢复不会重铺铜、保存或发布。用 `wf efficiency --days 7` 查看短间隔回读和轮询等待。等待时间仅统计轮询间隔。

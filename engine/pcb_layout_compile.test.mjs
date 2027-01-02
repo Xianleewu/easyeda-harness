@@ -400,3 +400,45 @@ test('a same-width bridge split at a new off-pad tee identifies both terminals i
   assert.deepEqual(padInteriorTees(data,data,pads),[]);
  assert.deepEqual(padInteriorTees([a,b,branch],[a,b],pads),[]);
 });
+
+test('a single bound placement batch checks interacting cells and fails closed on stale or incomplete inputs',async t=>{
+ const {mkdtempSync,writeFileSync,readFileSync,rmSync,existsSync}=await import('node:fs');
+ const {spawnSync}=await import('node:child_process');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {publishBrief}=await import('./design_brief.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'cells-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const {snapshot,source,plan}=fixture();
+ const document={...snapshot.document,parentProjectUuid:'project',documentType:3},capturedAt=new Date().toISOString();
+ const artifacts={source:join(dir,'source.txt'),snapshot:join(dir,'pcb-snapshot.json')};
+ writeFileSync(artifacts.source,source);
+ writeFileSync(artifacts.snapshot,JSON.stringify({...snapshot,document,capturedAt}));
+ writeFileSync(join(dir,'pcb-context.json'),JSON.stringify({schema:'easyeda-harness-pcb-context/v1',
+   document,capturedAt,artifacts,actionQueue:[],state:{}}));
+ publishBrief(dir,true);
+ const file=join(dir,'plan.json'),cli=workflowCli(dir);
+ const run=()=>{
+  writeFileSync(file,JSON.stringify(plan));
+  return spawnSync(process.execPath,[cli,'batch',file,'--pcb','board'],{encoding:'utf8',
+    env:{...process.env,EASYEDA_ARTIFACT_DIR:dir,EASYEDA_CLI:'missing',EASYEDA_EFFICIENCY:'0',
+      EASYEDA_DOCUMENT_UUID:'board',EASYEDA_PROJECT_UUID:'project'}});
+ };
+ plan.cells=snapshot.components.map((c,i)=>({id:'cell'+i,placements:[{ref:c.ref,at:[i*100,0]}]}));
+ const green=run();
+ assert.equal(green.status,0,green.stderr+green.stdout);
+ const result=JSON.parse(green.stdout);
+ assert.equal(result.cells.length,2);
+ assert.equal(result.cells[0].pads,1);
+ assert.equal(JSON.parse(readFileSync(result.fullBatch)).cells[1].id,'cell1');
+ plan.cells[1].placements[0].at=[10,0];
+ const red=run();
+ assert.equal(red.status,1,red.stderr);
+ assert.ok(JSON.parse(red.stdout).cells.every(c=>c.findings>0));
+ plan.cells[1]=plan.cells[0];
+ const invalid=run();
+ assert.match(invalid.stderr,/duplicate cell id.*repeated member.*unassigned part/);
+ writeFileSync(artifacts.source,'changed');
+ assert.match(run().stderr,/Changed brief evidence/);
+ assert.equal(existsSync(join(dir,'pcb-preflight-receipt.json')),false);
+});

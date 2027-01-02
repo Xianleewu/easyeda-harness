@@ -218,3 +218,28 @@ node wf.mjs pcb-compile "$PLAN" --delta
 - Omit filters for an overview. Repeat `--ref` or `--net` for a union. Combining references with nets intersects terminals. `--rule` filters findings only. Inspect `missing`. Structured matches can omit free-text or geometric relationships. Use `findings.items[].index` as the zero-based deviation index for that rule in the full queue.
 - `parts`, `terminals`, `peers`, `tracks` and `findings` have separate pages using the same `--offset` and `--limit` (default 8, range 1 to 50). Follow `nextOffset` and read original evidence where `truncated` appears. Schematic terminals use the authoritative netlist for the current sheet. PCB coordinates use mil. `lengthMm` sums lines and arcs only, excluding vias and pours. A `null` net remains unknown.
 - `--delta` compares complete offline rule findings. `afterOnly` is unique to the candidate, `beforeOnly` unique to the baseline and `retained` unchanged. A moved finding can appear on both sides. The schematic compiler logs a JSON line and the PCB compiler returns one JSON object. `fullReport` points to the complete candidate result. Always check actual persisted state separately.
+
+<a id="folder-batch"></a>
+## 9. Stage context and placement batches
+
+Choose `node wf.mjs runbook --stage placement` or one of `schematic`, `routing` and `verify`. Each `brief` suggests a stage and next action based on document type, routing evidence and selectors. Override with `--stage`. Stage selection only changes presentation.
+
+Choose the commands that fit the task. The first command applies to an explicitly selected folder project with its own private `EASYEDA_ARTIFACT_DIR`. For online work stay in the requested cloud project and capture with `wf check --pcb UUID`. Both full capture paths support queries.
+
+```bash
+node wf.mjs folder-readback "$SESSION" "$PCB_UUID" --pcb --bundle
+node wf.mjs brief --pcb "$PCB_UUID" --view nets --view drc
+node wf.mjs brief --pcb "$PCB_UUID" --ref "$REF" --pad "$NUMBER" --view pads
+node wf.mjs brief --pcb "$PCB_UUID" --net "$NET" --view tracks --view vias
+node wf.mjs batch "$PLAN" --pcb "$PCB_UUID"
+```
+
+- A full folder capture publishes a `briefDir`. Add `--bundle` when the netlist is also needed. Optionally append `--policy "$POLICY"`. The capture checks the same tab and stable source around geometry, detailed DRC and export, then compares every footprint and pad net. Inspect `connectivity`, `failedRules` and `pcb-folder-context.json`. A successful capture can have open connections or missing policy. Equal net names alone cannot establish physical continuity.
+- Repeat `--view` for more sections. Schematic pins use `--ref "$REF" --pin "$NUMBER" --view pads`. Track and via lookups by part or pad follow the selected nets. Native DRC records include `links` only for identifiable objects. Follow each `nextOffset`. For historical unbound folders only, `brief --pcb UUID --archive` compares the raw readback and source to the entire reconstructed snapshot. Any mismatch blocks the query. This mode creates no binding.
+- `batch` accepts the same placement plan as the normal compiler. Give each cell in `cells` a unique `id`. Start `placements` with an anchor using `ref` and `at`. Use `offset` or attach subsequent members to preceding members of that cell with `to`, `side` and `gapMil`. Cover every part exactly once. One compilation evaluates all interactions. `pcb-batch.json` lists cell boxes, members, shared issues and unassigned global issues. Shared findings can occur under multiple cells. Check `fullReport` and `afterOnly` before a fresh live preflight and guarded commit of this same plan. Discard prior candidates on failure.
+
+### Observe an existing native routing job
+
+Only use an authorized disposable `RouteSandbox-*` folder. Native routing transactions monitor the original job automatically. Polling grows from 1.5 to 10 seconds with a default budget of 1800 seconds. `--timeout` accepts 1 to 86400 seconds. An in-flight CLI call can exceed the budget. A timeout leaves the worker alone. After interruption use `node wf.mjs inspect --route-sandbox "$SESSION" --wait --timeout 1800` in the original artifact directory. See `routing-experiment/monitor.json` for the last observation and the adjacent terminal logs and pair failures. Timeout, lost identity, partial completion and failure exit nonzero. Never resubmit an uncertain operation.
+
+On completion inspect the returned `briefDir`, `route-report.json` and `copper-audit.json`. Recovery collects a separate observation without rebuilding copper, saving or publishing. For old jobs with `planBound: false` only generic checks apply. If the plan required a rebuild, investigate any missing rebuild confirmation. `wf efficiency --days 7` reports closely spaced folder reads and the time spent sleeping between polls.

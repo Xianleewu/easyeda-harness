@@ -1,9 +1,14 @@
 // Folder readback never writes. Native engine trials below require a distinct,
 // disposable CLI session and a single-use receipt.
+import {invalidateBrief} from './design_brief.mjs';
+import {publishFolder} from './folder_evidence.mjs';
+import {timed,trackDocument} from './efficiency.mjs';
+import {createHash} from 'node:crypto';
+import {waitBudget,monitorRoute,writeStatus} from './route_monitor.mjs';
 import {spawnSync} from 'node:child_process';
 import {openPadIndex} from './pcb_placement_qc.mjs';
 import {bindPlaneFillEnds} from './pcb_plane_tree.mjs';
-import {existsSync,realpathSync,writeFileSync,readFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,realpathSync,writeFileSync,readFileSync} from 'node:fs';
 import path from 'node:path';
 import {SNAPSHOT_CODE,assertRenderedTextCoverage} from './bridge_windows.mjs';
 import {parseNetLabels,assertNetLabelCoverage,enrichNetLabels} from './source_labels.mjs';
@@ -77,23 +82,39 @@ export function validateBoardNetlist(doc,after,text,uuid,snapshot){
   return {doc,netlist};
 }
 
-export async function readFolderPcb(session,uuid,outDir,netlistOnly=false,ratlinesOnly=false,gerberOnly=false){
+export async function readFolderPcb(session,uuid,outDir,options={}){
+  const {netlistOnly,gerberOnly,ratlinesOnly}=options;
   if(!session||!/^[0-9a-f]{16,32}$/i.test(uuid))throw Error('Expected session and PCB UUID');
-  const read=async code=>cli('invoke','--session',session,'--code',code).value;
-  const document=await read(`
+  const full=!netlistOnly&&!gerberOnly&&!ratlinesOnly;
+  if(full){
+    invalidateBrief(outDir,true);
+    writeFileSync(path.join(outDir,'.folder-capture'),'managed',{mode:0o600});
+  }
+  const read=async (code,stage='open')=>timed('folder'+stage.split('-')[0],()=>cli('invoke','--session',session,'--code',code).value);
+  const {document,initialSource}=await read(`
     const uuid=${JSON.stringify(uuid)};
     const active=()=>eda.dmt_SelectControl.getCurrentDocumentInfo();
-    if((await active())?.uuid!==uuid)await eda.dmt_EditorControl.openDocument(uuid);
+    if((await active())?.uuid!==uuid){
+      ${options.project?'throw Error("Sandbox PCB no longer active");':'await eda.dmt_EditorControl.openDocument(uuid);'}
+    }
     for(let i=0;i<60;i++){
       const doc=await active();
       if(doc?.documentType===3&&doc.uuid===uuid){
         const source=await eda.sys_FileManager.getDocumentSource();
-        if(source?.split('\\n')[0].includes(uuid))return doc;
+        if(source?.split('\\n')[0].includes(uuid)){
+          const after=await active();
+          if(!doc.parentProjectUuid||after?.uuid!==uuid||after.documentType!==3||after.parentProjectUuid!==doc.parentProjectUuid||after.tabId!==doc.tabId)throw Error('PCB changed during open');
+          return {document:doc,initialSource:${full?'source':'null'}};
+        }
       }
       await new Promise(r=>setTimeout(r,250));
     }
     throw Error('PCB source not ready');
   `);
+  if((options.project&&document.parentProjectUuid!==options.project)||
+     (process.env.EASYEDA_PROJECT_UUID&&document.parentProjectUuid!==process.env.EASYEDA_PROJECT_UUID)||
+     (process.env.EASYEDA_DOCUMENT_UUID&&uuid!==process.env.EASYEDA_DOCUMENT_UUID))throw Error('Folder target mismatch');
+  trackDocument(document);
   if(gerberOnly){
     const {exportFolderGerber}=await import('./pcb_route_export.mjs');
     return exportFolderGerber({document,read,outDir,session});
@@ -114,13 +135,16 @@ export async function readFolderPcb(session,uuid,outDir,netlistOnly=false,ratlin
     return {target,components:Object.keys(result.netlist.components).length};
   }
   const {readPcbBatches,buildPcbSnapshot}=await import('./pcb_live_snapshot.mjs');
-  const data=await readPcbBatches(document,read,64);
-  writeFileSync(path.join(outDir,'pcb-readback.json'),JSON.stringify(data),{mode:0o600});
+  const {netlists,...data}=await readPcbBatches(document,read,64,{initialSource,includeNetlist:options.bundle});
   const snapshot=buildPcbSnapshot(data,{allowUnoutlined:true});
   snapshot.sourceArtifact=path.join(outDir,'pcb-snapshot.source.txt');
   writeFileSync(snapshot.sourceArtifact,data.source);
   writeFileSync(path.join(outDir,'pcb-snapshot.json'),JSON.stringify(snapshot));
-  return {document,components:snapshot.components.length,drc:snapshot.drc.findings.length};
+  const exported=options.bundle?validateBoardNetlist(document,document,netlists,uuid,snapshot):undefined;
+  if(exported)data.netlistHash=digest(JSON.stringify(exported));
+  writeFileSync(path.join(outDir,'pcb-readback.json'),JSON.stringify(data),{mode:0o600});
+  const summary=publishFolder(outDir,snapshot,{policy:options.policy,exported,origin:options.origin});
+  return {document,components:snapshot.components.length,drc:snapshot.drc.findings.length,...summary};
 }
 
 export function folderCommand(cmd,args,outDir) {
@@ -377,10 +401,12 @@ export function routeJobEvidence(jobId,status,log) {
     canReadResult:status.state==='completed'&&status.partial!==true,tail,
     pairFailures:nativePairFailures(log)};
 }
-export function inspectRouteSandbox(outDir,requestedSession) {
+export function inspectRouteSandbox(outDir,requestedSession,expectedJob) {
   const folder=path.join(outDir,'routing-experiment');
   const {jobId}=JSON.parse(readFileSync(path.join(folder,'job.json'),'utf8'));
   const {session,manifest,document}=JSON.parse(readFileSync(path.join(outDir,'pcb-context.json'),'utf8'));
+  if(typeof jobId!=='string'||!jobId||(expectedJob&&expectedJob!==jobId))throw Error('Sandbox job mismatch');
+  checkSandboxTarget(document);
   if(!requestedSession||session!==requestedSession)throw Error('Sandbox session mismatch');
   requireRouteSession(cli('session','list').value.find(s=>s.sessionId===session),session,manifest);
   const result=cli('invoke','--session',session,'--code',
@@ -388,6 +414,9 @@ export function inspectRouteSandbox(outDir,requestedSession) {
     '||d?.parentProjectUuid!=='+JSON.stringify(document.parentProjectUuid)+'||d?.documentType!==3)throw Error("Wrong PCB");'+
     'const id='+JSON.stringify(jobId)+';return {log:await eda.pcb_Document.getAutoJobLog(id),status:await eda.pcb_Document.getAutoJobStatus(id)};').value;
   const report=routeJobEvidence(jobId,result.status,result.log);
+  writeStatus(folder,'native-log.json',result.log??{});
+  writeStatus(folder,'observed-status.json',result.status);
+  writeStatus(folder,'pair-failures.json',report.pairFailures);
   if(report.pairFailures.length){
     const snapshot=JSON.parse(readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8'));
     const before=readFileSync(path.join(folder,'before.txt'),'utf8');
@@ -405,9 +434,6 @@ export function inspectRouteSandbox(outDir,requestedSession) {
     report.grid=nativeGridEvidence(result.log,grid,snapshot);
     writeFileSync(path.join(folder,'grid-evidence.json'),JSON.stringify(report.grid));
   }
-  writeFileSync(path.join(folder,'native-log.json'),JSON.stringify(result.log??{}));
-  writeFileSync(path.join(folder,'observed-status.json'),JSON.stringify(result.status));
-  writeFileSync(path.join(folder,'pair-failures.json'),JSON.stringify(report.pairFailures));
   return report;
 }
 
@@ -528,7 +554,16 @@ export function importDiagnosticTarget(profile,snapshot,page){
   return sch.uuid;
 }
 
+function checkSandboxTarget(doc){
+  if((process.env.EASYEDA_DOCUMENT_UUID&&process.env.EASYEDA_DOCUMENT_UUID!==doc.uuid)||
+    (process.env.EASYEDA_PROJECT_UUID&&process.env.EASYEDA_PROJECT_UUID!==doc.parentProjectUuid))
+    throw Error('Sandbox target mismatch');
+  trackDocument(doc);
+}
+const sandboxGuard=doc=>'const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!=='+JSON.stringify(doc.uuid)+'||d?.parentProjectUuid!=='+JSON.stringify(doc.parentProjectUuid)+'||d?.documentType!==3)throw Error("Wrong PCB");';
+
 export async function nativeRouteSandbox({cmd,args,repo,outDir}){
+  const budget=waitBudget(args);
   const {createPcbReceipt,verifyPcbReceipt}=await import('./pcb_layout_transaction.mjs');
   const {judgePcbPlacement}=await import('./pcb_placement_qc.mjs');
   const {canonicalPcbSource}=await import('./pcb_layout_compile.mjs');
@@ -542,8 +577,9 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   const snapshotText=load(file('pcb-snapshot.json')),snapshot=JSON.parse(snapshotText);
   const doc=snapshot.document;
   if(doc.uuid!==documentUuid||doc.documentType!==3||!doc.parentProjectUuid)throw Error('Sandbox document mismatch');
+  checkSandboxTarget(doc);
   const invoke=code=>cli('invoke','--session',session,'--code',code).value;
-  const guard='const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!=='+JSON.stringify(doc.uuid)+'||d?.parentProjectUuid!=='+JSON.stringify(doc.parentProjectUuid)+'||d?.documentType!==3)throw Error("Wrong PCB");';
+  const guard=sandboxGuard(doc);
   const source=invoke(guard+'return await eda.sys_FileManager.getDocumentSource();');
   if(canonicalPcbSource(source)!==canonicalPcbSource(load(snapshot.sourceArtifact)))throw Error('Sandbox changed after measurement');
   const report=judgePcbPlacement(snapshot,{...plan.policy,stage:'placement'});
@@ -574,6 +610,7 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   if(cmd==='check'){
     const contextText=JSON.stringify({document:doc,session,manifest:active.path,report,actionQueue:report.results.filter(r=>!r.pass)});
     writeFileSync(context,contextText);
+    publishFolder(outDir,snapshot,{report,origin:'route-sandbox'});
     if(!ready&&!diagnostic)throw Error('Placement checks failed, see pcb-context.json');
     writeFileSync(receipt,JSON.stringify(createPcbReceipt({repo,source,contextText,planText,planPath,snapshotText,documentUuid})));
     return {session,documentUuid,deviation:report.deviationCount,unrouted:snapshot.drc.findings.length};
@@ -589,12 +626,12 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   if(diagnostic){
     const imported=invoke(guard+'return await eda.pcb_Document.importChanges('+JSON.stringify(diagnostic)+',true);');
     if(imported!==true)throw Error('Native import declined in sandbox');
-    const after=await readFolderPcb(session,doc.uuid,resultDir);
+    const after=await readFolderPcb(session,doc.uuid,resultDir,{origin:'route-result',project:doc.parentProjectUuid,policy:plan.policy});
     return {...after,diagnostic:true,saved:false,manufacturingAccepted:false};
   }
   if(repour){
     invoke(guard+'const a=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();return a.length;');
-    const after=await readFolderPcb(session,doc.uuid,resultDir);
+    const after=await readFolderPcb(session,doc.uuid,resultDir,{origin:'route-result',project:doc.parentProjectUuid,policy:plan.policy});
     const updated=JSON.parse(load(path.join(resultDir,'pcb-snapshot.json')));
     const post=judgePcbPlacement(updated,{...plan.policy,stage:'placement'});
     if(trial){
@@ -614,21 +651,73 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
     return {...after,saved:false,manufacturingAccepted:false};
   }
   const {jobId}=invoke(guard+'return await eda.pcb_Document.startAutoRouting('+JSON.stringify(plan.options)+');');
-  if(!jobId)throw Error('Native routing job unavailable');
-  const statusFile=path.join(resultDir,'job.json');
-  writeFileSync(statusFile,JSON.stringify({jobId,session}));
+  if(typeof jobId!=='string'||!jobId)throw Error('Native routing job unavailable. Inspect the sandbox before any further action.');
+  writeStatus(resultDir,'job.json',{jobId,session});
+  const binding={jobId,session,document:doc,contextHash:digest(contextText),snapshotHash:digest(snapshotText),planHash:digest(planText)};
+  writeFileSync(path.join(resultDir,'routing-plan.json'),planText,{flag:'wx',mode:0o600});
+  writeFileSync(path.join(resultDir,'binding.json'),JSON.stringify(binding),{flag:'wx',mode:0o600});
   const grid=plan.options?.engineConfig?.grid;
   if(grid)writeFileSync(path.join(resultDir,'grid-request.json'),JSON.stringify({id:jobId,grid}));
-  for(;;){
-    await new Promise(r=>setTimeout(r,3000));
-    const status=invoke(guard+'return await eda.pcb_Document.getAutoJobStatus('+JSON.stringify(jobId)+');');
-    if(status?.jobId!==jobId)throw Error('Native job identity lost');
-    writeFileSync(statusFile,JSON.stringify(status));
-    if(status.state==='completed')break;
-    if(['failed','canceled','cancelled'].includes(status.state))throw Error(JSON.stringify(status.error||status.state).slice(0,400));
+  const monitor=await waitForSandbox(outDir,session,jobId,guard,invoke,budget);
+  if(plan.rebuildAfter===true){
+    invoke(guard+'const a=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();return a.length;');
+    writeStatus(resultDir,'rebuilt.json',{jobId});
   }
-  if(plan.rebuildAfter===true)invoke(guard+'const a=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();return a.length;');
-  const after=await readFolderPcb(session,doc.uuid,resultDir);
+  return collectRoute({session,doc,resultDir,plan,monitor});
+}
+
+const digest=text=>createHash('sha256').update(text).digest('hex');
+
+async function waitForSandbox(outDir,session,jobId,guard,invoke,timeoutMs){
+  const dir=path.join(outDir,'routing-experiment');
+  return monitorRoute({jobId,timeoutMs,
+    status:()=>invoke(guard+'return await eda.pcb_Document.getAutoJobStatus('+JSON.stringify(jobId)+');'),
+    diagnose:()=>inspectRouteSandbox(outDir,session,jobId),
+    record:(observation,status)=>{
+      if(status)writeStatus(dir,'job.json',status);
+      writeStatus(dir,'monitor.json',{...observation,observedAt:new Date().toISOString()});
+    }});
+}
+
+// Recovery never calls startAutoRouting, save, or rebuildAllCopperRegions.
+// Use a separate directory so another observer cannot overwrite original QC.
+export async function resumeRouteSandbox(outDir,session,args){
+  const dir=path.join(outDir,'routing-experiment');
+  const load=name=>readFileSync(path.join(dir,name),'utf8');
+  const {jobId}=JSON.parse(load('job.json'));
+  const contextText=readFileSync(path.join(outDir,'pcb-context.json'),'utf8');
+  const {document:doc,session:original,manifest}=JSON.parse(contextText);
+  if(!session||original!==session||typeof jobId!=='string'||!jobId||doc?.documentType!==3||!doc.uuid||!doc.parentProjectUuid)
+    throw Error('Missing sandbox identity');
+  checkSandboxTarget(doc);
+  const snapshotText=readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8');
+  const snapshot=JSON.parse(snapshotText);
+  const {canonicalPcbSource}=await import('./pcb_layout_compile.mjs');
+  if(snapshot.document.uuid!==doc.uuid||snapshot.document.parentProjectUuid!==doc.parentProjectUuid||
+     canonicalPcbSource(load('before.txt'))!==canonicalPcbSource(readFileSync(path.join(outDir,'pcb-snapshot.source.txt'),'utf8')))
+    throw Error('Sandbox baseline mismatch');
+  let plan;
+  if(existsSync(path.join(dir,'binding.json'))||existsSync(path.join(dir,'routing-plan.json'))){
+    const b=JSON.parse(load('binding.json')),planText=load('routing-plan.json');
+    if(b.jobId!==jobId||b.session!==session||b.document.uuid!==doc.uuid||b.document.parentProjectUuid!==doc.parentProjectUuid||
+      b.contextHash!==digest(contextText)||b.snapshotHash!==digest(snapshotText)||b.planHash!==digest(planText))
+      throw Error('Routing job binding mismatch');
+    plan=JSON.parse(planText);
+  }
+  requireRouteSession(cli('session','list').value.find(s=>s.sessionId===session),session,manifest);
+  const invoke=code=>cli('invoke','--session',session,'--code',code).value;
+  const monitor=await waitForSandbox(outDir,session,jobId,sandboxGuard(doc),invoke,waitBudget(args));
+  const resultDir=mkdtempSync(path.join(dir,'observation-'));
+  const rebuildVerified=plan?.rebuildAfter===true&&existsSync(path.join(dir,'rebuilt.json'))&&JSON.parse(load('rebuilt.json')).jobId===jobId;
+  const result=await collectRoute({session,doc,resultDir,plan:plan??{},monitor});
+  return {...result,readOnly:true,planBound:!!plan,rebuildVerified};
+}
+
+async function collectRoute({session,doc,resultDir,plan,monitor}){
+  const {judgePcbPlacement}=await import('./pcb_placement_qc.mjs');
+  const load=f=>readFileSync(f,'utf8');
+  const after=await readFolderPcb(session,doc.uuid,resultDir,
+    {origin:'route-result',project:doc.parentProjectUuid,policy:{...plan.policy,stage:'routed'}});
   const fresh=JSON.parse(load(path.join(resultDir,'pcb-snapshot.json')));
   const {reviewPcbCopper,inspectRetracedCopper,inspectPairContinuity}=await import('./pcb_route_review.mjs');
   const sourceText=load(fresh.sourceArtifact);
@@ -638,5 +727,5 @@ export async function nativeRouteSandbox({cmd,args,repo,outDir}){
   writeFileSync(path.join(resultDir,'copper-audit.json'),JSON.stringify(copper));
   const routed=judgePcbPlacement(fresh,{...plan.policy,stage:'routed'});
   writeFileSync(path.join(resultDir,'route-report.json'),JSON.stringify(routed));
-  return {...after,jobId,saved:false,manufacturingAccepted:false,deviationCount:routed.deviationCount,copperFindings:copper.deviations.length};
+  return {...after,monitor,jobId:monitor.jobId,saved:false,manufacturingAccepted:false,deviationCount:routed.deviationCount,copperFindings:copper.deviations.length};
 }

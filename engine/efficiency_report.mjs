@@ -122,9 +122,23 @@ export function summarize(rows) {
   const commandMs=top.reduce((n,r)=>n+r.durationMs,0);
   const recurring=ranked(rules).map(r=>({...r,projects:ruleProjects.get(r.name).size}));
   const gaps=intervals(top),briefs=briefStats(rows);
+  const adjacent=new Map();
+  let closeReads=0;
+  for(const r of top.slice().sort((a,b)=>a.start-b.start)){
+    if(r.kind!=='pcb'||!r.workspace)continue;
+    const last=adjacent.get(r.workspace);
+    if(r.command==='folder-readback'&&last?.command==='folder-readback'&&last.exit===0&&
+       r.start>=last.start+last.durationMs&&r.start-last.start-last.durationMs<10000)closeReads++;
+    adjacent.set(r.workspace,r);
+  }
+  const monitored=rows.filter(r=>r.calls.routeStatus);
+  const routing={observations:monitored.length,polls:costs.get('routeStatus')?.count??0,
+    waitMs:costs.get('routeWait')?.ms??0,unresolved:monitored.filter(r=>['route-timeout','route-uncertain'].includes(r.outcome)).length};
   const hints=[];
   const rollbacks=rows.filter(r=>r.rollback).length;
   if(rows.some(r=>r.rollback==='unverified'))hints.push('存在未确认的回滚记录，先核实文档和源差异，再考虑后续写入。');
+  if(routing.unresolved)hints.push('存在未确认的原生任务记录，检查原目录和会话，用 wf inspect --route-sandbox SESSION --wait 继续观察，勿重复提交。');
+  if(closeReads>=2)hints.push('同一 PCB 目录连续读取间隔小于 10 秒，若分别取快照和网表，改用 folder-readback SESSION UUID --pcb --bundle，随后用 brief。');
   if(rollbacks)hints.push(`发生 ${rollbacks} 次回滚，先复现失败条件并补离线预检，再提交同类操作。`);
   if(outcomes.get('receipt'))hints.push(`有 ${outcomes.get('receipt')} 次凭据问题，先离线准备候选，临近写入再刷新失效的预检。`);
   if(checks.afterToBefore)hints.push(`写后紧接下一次写前有 ${checks.afterToBefore} 对相同取证，检查是否能把同一功能单元的操作合成一份分步计划。`);
@@ -138,7 +152,7 @@ export function summarize(rows) {
   if(gaps.count>=3&&gaps.ms>commandMs)hints.push('命令之间的间隔超过工具执行时间，检查是否反复读文件、手调坐标或等待反馈，优先复用结构化修复队列。');
   if(!hints.length&&breakdown.length)hints.push(`累计耗时最长的是 ${breakdown[0].name}，按相同任务和验收条件对照耗时再优化。`);
   return {commands:top.length,processes:rows.length,projects:projects.size,documents:docs.size,
-    gaps,briefs,commandMs,verifiedWrites:verified.length,msPerWrite:verified.length?Math.round(commandMs/verified.length):null,
+    gaps,briefs,commandMs,closeReads,routing,verifiedWrites:verified.length,msPerWrite:verified.length?Math.round(commandMs/verified.length):null,
     failedCommands:top.filter(r=>r.exit!==0&&!['blocked','review-pending','placement'].includes(r.outcome)).length,
     verifiedReadbacks:rows.filter(r=>r.outcome==='readback'&&r.exit===0).length,rollbacks,
     unverifiedRollbacks:rows.filter(r=>r.rollback==='unverified').length,checks,breakdown,
@@ -217,6 +231,8 @@ export function efficiencyReport(args=[]) {
   const seconds=ms=>(ms/1000).toFixed(2)+'s';
   const lines=[`近 ${days} 天 · ${report.projects} 个工程 · ${report.commands} 次顶层命令 · 累计 ${seconds(report.commandMs)}（不含命令间的 AI 和人工时间）`,
     `已验证写入 ${report.verifiedWrites}，恢复复读 ${report.verifiedReadbacks}，回滚 ${report.rollbacks}，相邻取证重复 ${report.checks.duplicates}/${report.checks.comparable} 对`];
+  if(report.closeReads)lines.push('PCB 同目录短间隔读取 '+report.closeReads+' 对（10 秒内）');
+  if(report.routing.observations)lines.push('原生布线监控 '+report.routing.observations+' 次 · 轮询 '+report.routing.polls+' 次 · 轮询间等待 '+seconds(report.routing.waitMs)+' · 状态未确认记录 '+report.routing.unresolved);
   if(report.briefs.queries)lines.push('离线局部查询 '+report.briefs.queries+' 次 · '+report.briefs.captures+' 份取证 · 返回中位大小 '+report.briefs.medianBytes+' 字节');
   if(report.gaps.count)lines.push('同工程命令间隔（≤30 分钟） '+report.gaps.count+' 段 · 累计 '+seconds(report.gaps.ms)+' · 中位 '+seconds(report.gaps.medianMs)+' · 含等待及其它操作');
   for(const p of report.byProject.slice(0,5)){

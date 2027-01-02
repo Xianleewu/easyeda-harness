@@ -104,10 +104,10 @@ return {components,designators};`;
 
 export const readComponentGeometryCode=id=>'const ids='+JSON.stringify([id])+';'+GEOMETRY;
 
-export async function readPcbBatches(document,read,batchSize=10){
+export async function readPcbBatches(document,read,batchSize=10,{initialSource,includeNetlist=false}={}){
  if(!Number.isInteger(batchSize)||batchSize<1)throw Error('Invalid PCB read batch size');
  const guard=IDENTITY+`if(d.uuid!==${JSON.stringify(document.uuid)}||d.parentProjectUuid!==${JSON.stringify(document.parentProjectUuid)}||d.tabId!==${JSON.stringify(document.tabId)})throw Error('PCB window changed');`;
- const source=await read(guard+'return await eda.sys_FileManager.getDocumentSource();','source');
+ const source=initialSource??await read(guard+'return await eda.sys_FileManager.getDocumentSource();','source');
  const rows=readRecords(source);
  const ids=rows.filter(r=>r.head.type==='COMPONENT').map(r=>r.head.id);
  const textIds=rows.filter(r=>r.head.type==='STRING'&&[3,4].includes(r.atom.layerId)).map(r=>r.head.id);
@@ -132,9 +132,11 @@ export async function readPcbBatches(document,read,batchSize=10){
  const ratlines=shared?await captureRatlines(document,(code,stage)=>read(guard+code,stage)):null;
  const after=await read(guard+`
 const drc=await eda.pcb_Drc.checkDetailed({includeGroups:false});
+const netlistText=${includeNetlist?"JSON.stringify(await eda.pcb_Net.getNetlist('JLCEDA'))":"null"};
+const finalSource=await eda.sys_FileManager.getDocumentSource();
 const finalDocument=await eda.dmt_SelectControl.getCurrentDocumentInfo();
 if(finalDocument?.documentType!==3||finalDocument.uuid!==d.uuid||finalDocument.parentProjectUuid!==d.parentProjectUuid||finalDocument.tabId!==d.tabId)throw Error('PCB changed during capture');
-return {source:await eda.sys_FileManager.getDocumentSource(),drcText:JSON.stringify(drc)};`,'DRC');
+return {source:finalSource,netlistText,drcText:JSON.stringify(drc)};`,'DRC');
  // Some gateways truncate nested arrays at 200 items. Encode in the editor
  // so loss of a single row makes the response invalid, never partially green.
  if(typeof after.drcText==='string')after.drc=detailedPcbFindings(JSON.parse(after.drcText));
@@ -155,7 +157,7 @@ return {source:await eda.sys_FileManager.getDocumentSource(),drcText:JSON.string
   throw Error('PCB source changed during geometry/DRC capture: '+JSON.stringify(keys));
  }
  trackCapture('pcb',beforeRows,()=>JSON.stringify({components,designators,markingBoxes}));
- return {document,components,designators,source,drc:after.drc,...(ratlines?{ratlines}:{}),...(textIds.length?{markingBoxes}:{})};
+ return {document,components,designators,source,drc:after.drc,...(includeNetlist?{netlists:JSON.parse(after.netlistText)}:{}),...(ratlines?{ratlines}:{}),...(textIds.length?{markingBoxes}:{})};
 }
 
 export function buildPcbSnapshot(result,{allowUnoutlined=false,now=new Date().toISOString()}={}){

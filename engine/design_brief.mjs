@@ -13,9 +13,10 @@ export function invalidateBrief(dir,pcb){
   rmSync(marker(dir,pcb),{force:true});
 }
 
-function readEvidence(dir,pcb,expected){
+function readEvidence(dir,pcb,expected,folder=expected?.folder===true){
   const root=realpathSync(dir);
-  const hashes={};
+  const hashes=folder?{folder:true}:{};
+  if(folder&&!pcb)throw Error('Wrong capture type');
   function read(key,file){
     const target=realpathSync(file);
     if(!target.startsWith(root+path.sep))throw Error('Brief evidence outside artifact directory');
@@ -24,35 +25,40 @@ function readEvidence(dir,pcb,expected){
     if(expected&&expected[key]!==hashes[key])throw Error('Changed brief evidence: '+key);
     return text;
   }
-  const context=JSON.parse(read('context',path.join(root,pcb?'pcb-context.json':'workflow-context.json')));
+  const context=JSON.parse(read('context',path.join(root,folder?'pcb-folder-context.json':pcb?'pcb-context.json':'workflow-context.json')));
   if(context.schema!==(pcb?'easyeda-harness-pcb-context/v1':'easyeda-harness-context/v2')||
     !Array.isArray(context.actionQueue)||!context.state||!Number.isFinite(Date.parse(context.capturedAt)))
     throw Error('Incomplete workflow context');
   const {document:doc,artifacts}=context;
   if(!doc?.uuid||!doc.parentProjectUuid||doc.documentType!==(pcb?3:1))throw Error('Incomplete brief identity');
-  read('source',artifacts.source);
+  const source=read('source',artifacts.source);
+  if(folder)read('raw',artifacts.raw);
   const geometry=read('geometry',pcb?artifacts.snapshot:artifacts.geometry);
-  const netlist=!pcb&&artifacts.netlist?read('netlist',artifacts.netlist):null;
-  return {context,geometry,netlist,hashes};
+  const netlist=(!pcb||folder)&&artifacts.netlist?read('netlist',artifacts.netlist):null;
+  return {context,geometry,netlist,hashes,source};
 }
 
 // Publish only after all evidence was written. A failed capture leaves no
 // usable marker. The digest set binds the files to one local observation.
-export function publishBrief(dir,pcb){
+export function publishBrief(dir,pcb,folder=false){
   try{
-    const {hashes}=readEvidence(dir,pcb);
+    const {hashes}=readEvidence(dir,pcb,undefined,folder);
     writeFileSync(marker(dir,pcb),JSON.stringify(hashes),{flag:'wx',mode:0o600});
-  }catch{
+  }catch(error){
+    if(folder)throw error;
     console.error('Offline brief unavailable. Use the complete capture for diagnosis.');
   }
 }
 
-function parseArgs(args){
-  const filters={refs:new Set(),nets:new Set(),rules:new Set(),limit:8,offset:0};
+export function parseArgs(args){
+  const filters={pins:new Set(),views:new Set(),refs:new Set(),nets:new Set(),rules:new Set(),limit:8,offset:0};
   for(let i=0;i<args.length;i+=2){
     const flag=args[i],value=args[i+1];
     if(!value?.trim()||value.startsWith('--'))throw Error('Missing value for '+flag);
     if(flag==='--ref')filters.refs.add(value);
+    else if(flag==='--pin'||flag==='--pad')filters.pins.add(value);
+    else if(flag==='--view'&&['nets','pads','tracks','vias','drc'].includes(value))filters.views.add(value);
+    else if(flag==='--stage'&&!filters.stage)filters.stage=value;
     else if(flag==='--net')filters.nets.add(value);
     else if(flag==='--rule')filters.rules.add(value);
     else if(flag==='--pcb'&&!filters.pcb)filters.pcb=value;
@@ -62,22 +68,38 @@ function parseArgs(args){
       filters[flag.slice(2)]=n;
     }else throw Error('Usage: wf brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--limit N] [--offset N]');
   }
+  if(!filters.pcb&&[...filters.views].some(v=>!['nets','pads'].includes(v)))throw Error('PCB view requires --pcb UUID');
+  if(filters.pins.size&&!filters.refs.size)throw Error('Select --ref with each pin/pad query');
   return filters;
 }
 
-export function readBrief(dir,args,env=process.env){
-  const filters=parseArgs(args),pcb=!!filters.pcb;
+export function boundCapture(dir,filters,env=process.env){
+  const pcb=!!filters.pcb;
   try{
     const expected=JSON.parse(readFileSync(marker(dir,pcb),'utf8'));
     if(!expected?.context)throw Error('Missing capture binding');
-    const {context,geometry,netlist}=readEvidence(dir,pcb,expected);
+    const {context,geometry,netlist,source}=readEvidence(dir,pcb,expected);
     const {uuid,parentProjectUuid}=context.document;
     if((pcb&&filters.pcb!==uuid)||(env.EASYEDA_DOCUMENT_UUID&&env.EASYEDA_DOCUMENT_UUID!==uuid)||
        (env.EASYEDA_PROJECT_UUID&&env.EASYEDA_PROJECT_UUID!==parentProjectUuid))throw Error('Brief target mismatch');
-    return buildBrief(context,JSON.parse(geometry),netlist?JSON.parse(netlist):null,filters);
+    const model=JSON.parse(geometry);
+    if(pcb)assertSnapshot(context,model);
+    return {context,model,source,netlist:netlist?JSON.parse(netlist):null};
   }catch(e){
     throw Error('Offline brief unavailable ('+(e.code||e.message)+'). Check target and capture with '+guidance(pcb));
   }
+}
+
+export function readBrief(dir,args,env=process.env){
+  const filters=parseArgs(args);
+  const {context,model,netlist}=boundCapture(dir,filters,env);
+  return buildBrief(context,model,netlist,filters);
+}
+
+function assertSnapshot(context,model){
+  const doc=context.document;
+  if(doc.uuid!==model.document?.uuid||doc.parentProjectUuid!==model.document.parentProjectUuid||
+    model.capturedAt!==context.capturedAt)throw Error('PCB snapshot does not match capture');
 }
 
 function page(items,{limit,offset}){
@@ -86,7 +108,7 @@ function page(items,{limit,offset}){
 
 const pick=(item,keys)=>Object.fromEntries(keys.filter(k=>item?.[k]!=null).map(k=>[k,item[k]]));
 const location=['id','x','y','rotation','layer','bbox'];
-const findingKeys=['kind','errorType','errorObjType','minimum','grid','clearanceMil','requiredMil','axis','value','obj1','obj2','objects','id','ref','designator','refs','a','b','pin','pins','net','nets','at','bbox','peerBox','segment','gap','minGap','actual','expected','message','severity','cell','module'];
+const findingKeys=['kind','errorType','errorObjType','minimum','grid','clearanceMil','requiredMil','axis','value','obj1','obj2','links','objects','id','ref','designator','refs','a','b','pin','pins','net','nets','at','bbox','peerBox','segment','gap','minGap','actual','expected','message','severity','cell','module'];
 export function briefFinding(d){
   if(JSON.stringify(d).length<=480)return d;
   const summary={truncated:true};
@@ -149,18 +171,44 @@ function indexGeometry(model,netlist,pcb){
   return {parts,endpoints,routes};
 }
 
+// Keep native violations intact. Expose unambiguous source-object links
+// separately from the net claimed by the editor.
+export function nativeRows(model){
+  const objects=new Map();
+  const add=(item,ref,net=item.net)=>{
+    if(item.id)objects.set(item.id,objects.has(item.id)?null:{id:item.id,ref,net,number:item.number});
+  };
+  for(const c of model.components??[]){
+    add(c,c.ref);
+    for(const pad of c.pads??[])add(pad,c.ref);
+  }
+  for(const item of [...(model.routeLines??[]),...(model.viaDrills??[])])add(item);
+  for(const item of model.freePads??[])add(item,undefined,item.netName);
+  return (model.drc?.findings??[]).map(row=>{
+    const links=[row.obj1,row.obj2].map(o=>objects.get(o?.id??o)).filter(Boolean);
+    return links.length?{...row,links}:row;
+  });
+}
+
+export function nativeOpens(rows){
+  return rows.filter(f=>['Connection Error','No Connection'].includes(f.errorType)).map(f=>{
+    const linked=new Set((f.links??[]).map(p=>p.net).filter(Boolean));
+    return {net:f.net||(linked.size===1?[...linked][0]:null)};
+  });
+}
+
 export function buildBrief(context,model,netlist,options={}){
-  const {refs=new Set(),nets=new Set(),rules=new Set(),limit=8,offset=0}=options;
+  const {refs=new Set(),nets=new Set(),rules=new Set(),pins=new Set(),limit=8,offset=0}=options;
+  const views=new Set(options.views);
   const bounds={limit,offset},doc=context.document,pcb=doc.documentType===3;
-  if(pcb&&(doc.uuid!==model.document?.uuid||doc.parentProjectUuid!==model.document.parentProjectUuid||
-    model.capturedAt!==context.capturedAt))throw Error('PCB snapshot does not match capture');
+  if(pcb)assertSnapshot(context,model);
   const {parts,endpoints,routes}=indexGeometry(model,netlist,pcb);
-  if(!pcb&&nets.size&&!netlist)throw Error('Authoritative netlist unavailable');
+  if(!pcb&&(nets.size||views.has('nets'))&&!netlist)throw Error('Authoritative netlist unavailable');
   const allRefs=new Set(parts.map(c=>c.ref));
-  const allNets=new Set([...endpoints.map(p=>p.net).filter(Boolean),...routes.keys()]);
-  const selected=endpoints.filter(p=>(!refs.size||refs.has(p.ref))&&(!nets.size||nets.has(p.net)));
+  const allNets=new Set([...endpoints.map(p=>p.net).filter(Boolean),...routes.keys(),...(model.viaDrills??[]).map(v=>v.net).filter(Boolean)]);
+  const selected=endpoints.filter(p=>(!pins.size||pins.has(String(p.number)))&&(!refs.size||refs.has(p.ref))&&(!nets.size||nets.has(p.net)));
   const selectedRefs=refs.size?refs:new Set(selected.map(p=>p.ref).filter(Boolean));
-  const selectedNets=nets.size?nets:new Set(selected.map(p=>p.net).filter(Boolean));
+  const selectedNets=refs.size?new Set(selected.map(p=>p.net).filter(Boolean)):nets.size?nets:allNets;
   const queue=context.actionQueue.map(q=>({rule:q.token??q.id,priority:q.priority,
     count:q.magnitude??q.deviations.length,rows:q.deviations}));
   const findings=[];
@@ -192,5 +240,64 @@ export function buildBrief(context,model,netlist,options={}){
     if(pcb)result.tracks=page([...routes.values()].filter(r=>selectedNets.has(r.net)).map(r=>({
       net:r.net,segments:r.segments,layers:[...r.layers],lengthMm:Number((r.mil*.0254).toFixed(4))})),bounds);
   }
+  if(pins.size)result.missing.pins=[...refs].flatMap(ref=>[...pins].filter(number=>
+    !selected.some(p=>p.ref===ref&&String(p.number)===number)).map(number=>({ref,number})));
+  if(context.origin)result.origin=context.origin;
+  if(context.connectivity)result.connectivity=context.connectivity;
+  const violations=pcb?nativeRows(model):[],open=nativeOpens(violations);
+  if(pcb)result.state.drc.open=model.drc?.verified===true&&Array.isArray(model.drc.findings)?open.length:null;
+  const stage=options.stage??(!pcb?'schematic':
+    context.origin?.startsWith('route-')||model.routeLines?.length||nets.size&&open.length?'routing':'placement');
+  result.stage=stage;
+  result.next=stageAdvice(stage,pcb);
+  // Preserve ordinary scoped queries. Stage defaults replace generic lists
+  // only when the caller has not already requested a particular section.
+  if(!views.size&&!rules.size){
+    if(stage==='routing'&&(!scoped||options.stage)){
+      views.add('nets');
+      if(model.drc?.verified)views.add('drc');
+      if(scoped){views.add('tracks');views.add('vias');views.add('pads');}
+    }
+    if(stage==='verify'){
+      delete result.parts;
+      if(pcb&&model.drc?.verified)views.add('drc');
+    }
+  }
+  if(views.size){
+    delete result.parts;delete result.peers;delete result.tracks;
+    if(!rules.size&&stage!=='verify'&&options.views?.size)delete result.findings;
+    if(views.has('pads'))result.terminals=page(selected,bounds);
+    else delete result.terminals;
+    const inScope=x=>!scoped||selectedNets.has(x.net);
+    const vias=model.viaDrills??[];
+    if(views.has('tracks'))result.segments=page((model.routeLines??[]).filter(inScope),bounds);
+    if(views.has('vias'))result.vias=page(vias.filter(inScope),bounds);
+    if(views.has('drc')){
+      if(!model.drc?.verified||!Array.isArray(model.drc.findings))throw Error('Missing native DRC');
+      const rows=violations.filter(d=>!scoped||inScope(d)||
+        (refs.size&&!pins.size&&!nets.size&&matchesFinding(d,refs,new Set()))||
+        (selectedNets.size&&matchesFinding(d,new Set(),selectedNets)));
+      result.drc=page(rows,bounds);
+      result.drc.items=result.drc.items.map(briefFinding);
+    }
+    if(views.has('nets')){
+      const counts=new Map([...allNets].map(net=>[net,{net,terminals:0,...(pcb?{vias:0,segments:routes.get(net)?.segments??0,open:0}:{})}]));
+      for(const p of endpoints)if(counts.has(p.net))counts.get(p.net).terminals++;
+      for(const v of vias)if(counts.has(v.net))counts.get(v.net).vias++;
+      for(const f of open)if(counts.has(f.net))counts.get(f.net).open++;
+      result.nets=page([...counts.values()].filter(inScope),bounds);
+    }
+  }
   return result;
+}
+
+export function stageAdvice(stage,pcb){
+  const stages={
+    schematic:'Review pins and the repair queue. Compile one transform with --delta before refreshing lint.',
+    placement:'Review anchors and pad nets. Run wf batch on the cell plan before binding a live plan.',
+    routing:'Inspect --view nets --view drc, then scope --view tracks --view vias by net. Resolve any pending job before editing.',
+    verify:pcb?'Check the full report, fresh native DRC, saved source, connectivity and visual matrix.':'Check coverage, native DRC, saved source and the fresh visual matrix.',
+  };
+  if(!Object.hasOwn(stages,stage)||(stage!=='verify'&&pcb===(stage==='schematic')))throw Error('Invalid stage for this document');
+  return stages[stage];
 }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const repo=fileURLToPath(new URL('../',import.meta.url));
-const tracked=new Set('brief status check lint audit review inspect compile commit srccommit api seed readback pcb-sync pcb-check pcb-compile pcb-export quick fix catalog archive device-archive compare folder-readback'.split(' '));
+const tracked=new Set('brief batch status check lint audit review inspect compile commit srccommit api seed readback pcb-sync pcb-check pcb-compile pcb-export quick fix catalog archive device-archive compare folder-readback'.split(' '));
 export const knownCommand=command=>tracked.has(command);
 export const ruleId=id=>typeof id==='string'&&/^(T|PCB)-[A-Z0-9-]{1,54}$/.test(id);
 const digest=value=>createHash('sha256').update(value).digest('hex').slice(0,24);
@@ -84,6 +84,10 @@ export function trackOutcome(outcome) {
 
 export function trackFailure(error) {
   if(!active)return;
+  if(active.calls.routeStatus&&['failed','partial','cancelled','canceled','timeout','uncertain','error','aborted'].includes(error?.outcome)){
+    active.outcome='route-'+error.outcome;
+    return;
+  }
   const text=String(error?.message||'');
   active.outcome=/receipt|回执|凭据|PCB preflight rejected/i.test(text)?'receipt':
     /identity|mismatch|drift|身份|漂移/i.test(text)?'identity':

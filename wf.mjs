@@ -47,7 +47,7 @@ let readBinding=null;
 // A read-only check may outlive its extension socket. A following transaction
 // can recover only the same document/project and exact captured source, never
 // the bridge's active window (which may be a read-only reference project).
-if(!['status','task','efficiency','runbook','brief'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
+if(!['status','task','efficiency','runbook','brief','batch'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
   try{
     const context=JSON.parse(readFileSync(contextPath,'utf8'));
     if(context.document?.uuid===process.env.EASYEDA_DOCUMENT_UUID)
@@ -134,7 +134,10 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 const commandStarted=performance.now();
 async function main() {
   if(cmd==='brief'){
-    const view=readBrief(outDir,args),json=JSON.stringify(view);
+    const view=args.includes('--archive')?
+      (await import('./engine/folder_evidence.mjs')).archiveBrief(outDir,args.filter(a=>a!=='--archive')):
+      readBrief(outDir,args);
+    const json=JSON.stringify(view);
     trackBrief(view,json);
     console.log(json);
     return;
@@ -189,15 +192,24 @@ async function main() {
     const {newProject}=await import('./engine/new_project.mjs');
     console.log(JSON.stringify(await newProject({cmd,repo,outDir,windowId:workflowWindowId,file:args[1]})));
   }else if(cmd==='inspect'&&args.includes('--route-sandbox')){
-    const {inspectRouteSandbox}=await import('./engine/folder_readback.mjs');
-    console.log(JSON.stringify(inspectRouteSandbox(outDir,args[args.indexOf('--route-sandbox')+1])));
+    prepareArtifacts();
+    const {inspectRouteSandbox,resumeRouteSandbox}=await import('./engine/folder_readback.mjs');
+    const session=args[args.indexOf('--route-sandbox')+1];
+    console.log(JSON.stringify(args.includes('--wait')?await resumeRouteSandbox(outDir,session,args):inspectRouteSandbox(outDir,session)));
   }else if(['check','api'].includes(cmd)&&args.includes('--route-sandbox')){
     const {nativeRouteSandbox}=await import('./engine/folder_readback.mjs');
     console.log(JSON.stringify(await nativeRouteSandbox({cmd,args,repo,outDir})));
   }else if(cmd==='folder-readback'&&args[2]==='--pcb'){
     prepareArtifacts();
     const {readFolderPcb}=await import('./engine/folder_readback.mjs');
-    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,args[3]==='--netlist-only',args[3]==='--ratlines-only',args[3]==='--gerber')));
+    const bundle=args[3]==='--bundle';
+    if(bundle?(args.length!==4&&!(args.length===6&&args[4]==='--policy')):
+      (args.length!==3&&!(args.length===4&&['--netlist-only','--ratlines-only','--gerber'].includes(args[3]))))
+      throw Error('Expected --pcb [--bundle [--policy file] | --netlist-only | --ratlines-only | --gerber]');
+    if(bundle)invalidateBrief(outDir,true);
+    const policy=args[4]==='--policy'?JSON.parse(readFileSync(args[5],'utf8')):{};
+    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,{bundle,policy,
+      netlistOnly:args[3]==='--netlist-only',ratlinesOnly:args[3]==='--ratlines-only',gerberOnly:args[3]==='--gerber'})));
   }else if(cmd==='api'&&args[0]==='--reopen-current-pcb'&&args.length===1){
     const {reopenCheckpoint}=await import('./engine/pcb_checkpoint.mjs');
     console.log(JSON.stringify(await reopenCheckpoint(outDir,process.env)));
@@ -231,12 +243,15 @@ async function main() {
     const result=await commitPcbLayout({repo,outDir,planPath:path.resolve(args[0]),restoreLocked:args.includes('--restore-locked')?args[args.indexOf('--restore-locked')+1]:null});
     if(result.restored){console.log(JSON.stringify(result));}else
     console.log(JSON.stringify({document:result.document,persisted:result.persisted,baselineDeviation:result.baselineDeviation,deviationCount:result.report.deviationCount,nativeDrc:result.report.results.find(r=>r.id==='PCB-NATIVE-DRC').detail,artifacts:result.artifacts},null,2));
-  }else if(cmd==='pcb-compile'){
+  }else if(cmd==='pcb-compile'||cmd==='batch'){
     const {compilePcbLayout}=await import('./engine/pcb_layout_compile.mjs');
-    const snapshot=JSON.parse(readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8'));
-    const source=readFileSync(snapshot.sourceArtifact,'utf8'),plan=JSON.parse(readFileSync(args[0],'utf8'));
-    trackDocument(snapshot.document);
-    const compiled=compilePcbLayout({source,snapshot,plan});
+    const batch=cmd==='batch'?await import('./engine/pcb_batch.mjs'):null;
+    if(batch)prepareArtifacts();
+    const plan=JSON.parse(readFileSync(args[0],'utf8'));
+    const input=batch?batch.batchInput(outDir,args,plan):{snapshot:JSON.parse(readFileSync(path.join(outDir,'pcb-snapshot.json'),'utf8')),plan};
+    if(!batch)input.source=readFileSync(input.snapshot.sourceArtifact,'utf8');
+    trackDocument(input.snapshot.document);
+    const compiled=compilePcbLayout(input);
     trackRules(compiled.report);
     if(!compiled.report.deterministicPass)trackOutcome('blocked');
     writeFileSync(path.join(outDir,'pcb-candidate-policy.json'),JSON.stringify(compiled.policy,null,2));
@@ -245,7 +260,14 @@ async function main() {
     writeFileSync(path.join(outDir,'pcb-candidate-report.json'),JSON.stringify(compiled.report,null,2));
     const {renderPcbPreview}=await import('./engine/pcb_preview.mjs');
     writeFileSync(path.join(outDir,'candidate-preview.svg'),renderPcbPreview(compiled.snapshot,compiled.policy));
-    if(args.includes('--delta'))console.log(JSON.stringify({deterministicPass:compiled.report.deterministicPass,
+    let summary;
+    if(batch){
+      const review=batch.reviewCells(compiled);
+      const fullBatch=path.join(outDir,'pcb-batch.json');
+      writeFileSync(fullBatch,JSON.stringify(review),{mode:0o600});
+      summary={...batch.batchSummary(review),fullBatch};
+    }
+    if(batch||args.includes('--delta'))console.log(JSON.stringify({...summary,deterministicPass:compiled.report.deterministicPass,
       ...candidateDelta(compiled.baselineReport,compiled.report),fullReport:path.join(outDir,'pcb-candidate-report.json')}));
     else console.log(JSON.stringify({boardMm:[compiled.snapshot.board.widthMil*.0254,compiled.snapshot.board.heightMil*.0254],baselineDeviation:compiled.baselineReport.deviationCount,deviation:compiled.report.deviationCount,findings:compiled.report.results.filter(r=>!r.pass)},null,2));
     if(!compiled.report.deterministicPass)process.exitCode=1;
@@ -742,7 +764,13 @@ async function main() {
     console.log(`工具链耗时：${result.measurement.durationMs} ms / ${result.measurement.budgetMs} ms；效率目标${result.measurement.efficiencyVerified?'通过':'未通过'}（仅连续执行阶段，不含候选编写）`);
     console.log(`计时证据：${result.performancePath}`);
   } else if (cmd === 'runbook') {
-    console.log(RUNBOOK);
+    if(args[0]==='--stage'){
+      const {stageAdvice}=await import('./engine/design_brief.mjs');
+      console.log(stageAdvice(args[1],args[1]!=='schematic'));
+      console.log('Review the required rules, check both UUIDs, use only guarded transactions and verify saved readback.');
+    }else console.log(RUNBOOK);
+    console.log('PCB 文件夹取证用 wf folder-readback SESSION UUID --pcb --bundle。wf brief --pcb UUID --view nets --view drc；按网络查 tracks、vias、pads。多单元在同一基线上运行 wf batch PLAN --pcb UUID。');
+    console.log('仅在授权沙盒使用原生布线。断开后用 wf inspect --route-sandbox SESSION --wait 恢复观察，禁止重复启动。');
     console.log('离线聚焦：node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--limit N] [--offset N]。读取本次完整取证中的局部信息，不签发回执。');
     console.log('候选差异：node compile.mjs transform.mjs --delta 或 node wf.mjs pcb-compile plan.json --delta。对比完整离线检查，仍须通过原有写入门禁。');
     console.log('本机工作流复盘：node wf.mjs efficiency [--days 30] [--json] [--history 私有目录]。');
@@ -753,7 +781,7 @@ async function main() {
       for(const hint of recent.hints.slice(0,3))console.log('近期改进建议 · '+hint);
     }catch{console.error('近期效率记录不可读，工作流门禁不受影响。');}
   } else {
-    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
+    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--view nets|pads|tracks|vias|drc] | batch PLAN --pcb UUID | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
   }
 }
 const feedback=['audit','review'].includes(cmd)?(await import('./engine/efficiency_report.mjs')).printProjectHint:undefined;

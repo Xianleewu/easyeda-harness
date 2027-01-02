@@ -6,6 +6,16 @@ After full capture, use `node wf.mjs brief` (PCB adds `--pcb UUID`) with repeate
 pagination. Use `--delta` on either offline compiler to spot new findings. Full evidence,
 the original gates and the acceptance requirements below remain mandatory.
 
+For folder PCB work read the [agent workflow](docs/getting-started.en.md#folder-batch).
+Use one `wf folder-readback SESSION UUID --pcb --bundle` when both snapshot and
+netlist are needed. Query the returned `briefDir` with `wf brief --pcb UUID`.
+Combine repeated `--view nets|pads|tracks|vias|drc` and `--ref REF --pad NUMBER`.
+Start a multi-cell placement with `wf batch PLAN --pcb UUID`. Use the full
+board and per-cell reports before binding the exact passing plan. A folder
+capture or a batch cannot authorize a write. For an existing native sandbox
+job run `wf inspect --route-sandbox SESSION --wait` in its original artifact
+directory. Never start another router when an observation is pending.
+
 ## First live use on this machine
 
 1. Read [installation](docs/getting-started.en.md) or [中文安装指南](docs/getting-started.md).
