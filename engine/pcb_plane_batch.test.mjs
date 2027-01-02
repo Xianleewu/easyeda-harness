@@ -66,3 +66,23 @@ test('reject stale, malformed or ambiguous evidence and refuse to expand the sel
   assert.throws(()=>compilePcbLayout({plan,snapshot:{document:{uuid:'b',parentProjectUuid:'project'}},
     source:'{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"b"}|'}),/source changed/);
 });
+
+test('a second reference requires both refill proofs and its own bound return policy',async()=>{
+  const {compilePlaneBatch}=await import('./pcb_plane_batch.mjs');
+  const {verifyAppendPlane}=await import('./pcb_copper_compile.mjs');
+  const {boardFromOutlineSource}=await import('./pcb_placement_qc.mjs');
+  const outline=['R',0,300,500,300,0,50];
+  const s={board:boardFromOutlineSource(outline),outlineCoverage:{complete:true},routeLines:[],fills:[],
+    viaDrills:[80,160].map(x=>({x,y:140,net:'r',outer:18}))};
+  const ref=(id,layerId,rect)=>({head:{type:'POUR',id},atom:{netName:'r',layerId,path:[rect],
+    keepIsland:false,pourType:{pourType:'SOLID'}}});
+  const cache=id=>({head:{type:'POURED',id:JSON.stringify(['POURED',id])},atom:{pourFill:[{fill:true,path:[[1,2,3,4,5,6]]}]}});
+  const rows=[ref('q',16,['R',40,240,240,180,0,10]),ref('p',15,['R',14,286,472,272,0,36]),
+    {head:{type:'POLY'},atom:{layerId:11,path:outline}},
+    {head:{type:'LAYER'},atom:{layerId:16,layerType:'SIGNAL',use:true}},cache('p'),cache('q')];
+  const plan={referencePlaneId:'p',planes:[['r',15]]};
+  verifyAppendPlane(rows,s,plan);
+  for(const missing of [4,5])assert.throws(()=>verifyAppendPlane(rows.filter((_,i)=>i!==missing),s,plan));
+  const source=rows.map(r=>JSON.stringify(r.head)+'||'+JSON.stringify(r.atom)).join('|\n');
+  assert.throws(()=>compilePlaneBatch({source,snapshot:s,policy:{}}),/referenceWindow policy/);
+});

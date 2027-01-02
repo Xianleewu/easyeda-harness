@@ -1,3 +1,4 @@
+import {verifySecondWindow} from './pcb_reference_window.mjs';
 import {padInteriorTees,coalesceTracks,routeEdit,routeDelta,projectReconnected,joinTrackExtensions} from './pcb_route_edit.mjs';
 import {routeLines} from './pcb_route_limits.mjs';
 import {arcPieces} from './pcb_arcs.mjs';
@@ -36,8 +37,10 @@ function insetPlane(board){
 }
 export function verifyAppendPlane(records,snapshot,plan){
  const layers=records.filter(r=>r.head.type==='POUR');
- const [ref]=layers;
- if(layers.length!==1||plan.planes?.length!==1||ref.atom.netName!==plan.planes[0][0]||
+ const ref=layers.length===2?layers.find(r=>r.atom.layerId===15):layers[0];
+ if(layers.length===2&&!plan.planeCorner)verifySecondWindow(records,snapshot,ref);
+ else if(layers.length!==1)throw Error('Incomplete copper append manifest');
+ if(plan.planes?.length!==1||ref.atom.netName!==plan.planes[0][0]||
     ref.atom.layerId!==plan.planes[0][1])throw Error('Incomplete copper append manifest');
  if(plan.planeCorner){
   if(plan.referencePlaneId!==undefined)throw Error('Conflicting reference plane declarations');
@@ -46,7 +49,9 @@ export function verifyAppendPlane(records,snapshot,plan){
  const {board,outlineCoverage}=snapshot,metal=ref.atom;
  const paths=records.filter(r=>r.head.type==='POLY'&&r.atom.layerId===11);
  const shape=board?.source,actual=shape&&boardFromOutlineSource(shape);
- const caches=records.filter(r=>r.head.type==='POURED');
+ const allCaches=records.filter(r=>r.head.type==='POURED');
+ if(allCaches.length!==layers.length)throw Error('Unverified full reference plane '+ref.head.id);
+ const caches=allCaches.filter(r=>r.head.id===JSON.stringify(['POURED',ref.head.id]));
  if(!ref.head.id||plan.referencePlaneId!==ref.head.id||plan.planes[0].length!==2||
    outlineCoverage?.complete!==true||!actual?.bbox||shape[0]!=='R'||actual.rotation!==0||
    actual.cornerRadiusMil!==board.cornerRadiusMil||actual.cornerRadiusMil<14||
@@ -95,7 +100,8 @@ export function validateCopper(snapshot,source,plan,repair,initialSolids=false,d
   if(type==='FILL'&&solidLayer(a.layerId)&&a.layerId>2){
    if(!allowed.includes(a.layerId)||!rows.some(r=>r.head.type==='LAYER'&&r.atom.layerId===a.layerId&&
       r.atom.use&&r.atom.layerType==='SIGNAL'&&!r.atom.locked)||
-      rows.some(r=>r.head.type==='POUR'&&r.atom.layerId===a.layerId))
+      rows.some(r=>r.head.type==='POUR'&&r.atom.layerId===a.layerId&&
+       !(!six&&!plan.replacePlanes&&a.layerId===16&&rows.filter(t=>t.head.type==='POUR').length===2&&rows.find(t=>t.head.type==='POUR'&&t.atom.layerId===15)?.atom.netName===r.atom.netName)))
     throw Error('Inner solid requires an enabled signal layer without a pour '+id);
   }
   if(type==='FILL'&&allowed.includes(a.layerId)){
@@ -126,6 +132,8 @@ export function validateCopper(snapshot,source,plan,repair,initialSolids=false,d
   }else metals.push({id,l:via?0:l,n,x,y,X,Y,r,...(field?{field}:{})});
  }
  const taps=initialSolids&&plan.kind==='solidCopper'&&plan.planePadIds!==undefined;
+ const secondary=rows.filter(r=>r.head.type==='POUR').length===2&&!six&&!plan.replacePlanes;
+ if(secondary)verifySecondWindow(rows,snapshot,rows.find(r=>r.head.type==='POUR'&&r.atom.layerId===15));
  if(initialSolids&&!taps){
   const vias=rows.filter(r=>r.head.type==='VIA').map(({atom:v})=>JSON.stringify([v.netName,v.centerX,v.centerY,v.viaDiameter,v.holeDiameter])).sort();
   if(JSON.stringify(vias)!==JSON.stringify((plan.stitches||[]).map(s=>JSON.stringify(s)).sort())||
@@ -264,7 +272,7 @@ export function validateCopper(snapshot,source,plan,repair,initialSolids=false,d
   const targets=new Set(plan.planePadIds),seen=new Set(),patches=[],barrels=[];
   const terminals=new Map(pads.map(p=>[p.id,p]));
   const [net,layer]=plan.planes[0];
-  if(poured.get(layer)!==net||poured.size!==1||!plan.stitches?.length||!targets.size)
+  if(poured.get(layer)!==net||poured.size!==(secondary?2:1)||!plan.stitches?.length||!targets.size)
    throw Error('Missing reference plane or terminal set');
   for(const {head,atom:a} of rows){
    if(head.type==='FILL'&&a.netName===net&&plan.regions.some(t=>t.layer===a.layerId&&

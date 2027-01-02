@@ -149,14 +149,15 @@ export function localExtensions(snapshot,policy,{radiusMil=4.5,maxSpanMil=60,gap
 export function compilePlaneBatch({source,snapshot,policy,options={}}){
   const records=readRecords(source);
   const planes=records.filter(r=>r.head.type==='POUR');
-  if(planes.length!==1||!snapshot.drc?.planeTree||!Array.isArray(snapshot.ratlines)||
+  if(planes.length===2&&!policy.referenceWindow)throw Error('A second reference requires the matching referenceWindow policy');
+  if(![1,2].includes(planes.length)||!snapshot.drc?.planeTree||!Array.isArray(snapshot.ratlines)||
     !isDeepStrictEqual(snapshot.drc.planeTree,provePlaneTree(snapshot,source,snapshot.ratlines)))
     throw Error('A fresh proven reference plane is required');
   const fields=constraintFields(records,snapshot.board);
   const reserved=fields.map(f=>({minX:f.left,maxX:f.right,minY:f.bottom,maxY:f.top}));
   const proposal=localExtensions(snapshot,policy,{...options,reserved:[...reserved,...(options.reserved??[])]});
   if(!proposal.regions.length)return proposal;
-  const [{head,atom}]=planes;
+  const {head,atom}=planes.find(r=>r.atom.layerId===15)??planes[0];
   const plan={kind:'solidCopper',planeSourceHash:pcbHash(canonicalPcbSource(source)),planeProject:snapshot.document.parentProjectUuid,
     incremental:true,extendPlane:true,remove:[],regions:proposal.regions,policy,
     pairs:[],planes:[[atom.netName,atom.layerId]],referencePlaneId:head.id,stitches:[],

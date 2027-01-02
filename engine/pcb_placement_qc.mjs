@@ -1,3 +1,4 @@
+import {referenceWindowIssues} from './pcb_reference_window.mjs';
 import {checkPadLegends} from "./pcb_pad_legend.mjs";
 import {checkSensePairs,checkWidthClasses,checkReferenceCrossings,checkLengthGroups,checkRouteLimits,checkSignalKeepouts,outerTrackClearance,measureLocalRoutes} from './pcb_route_limits.mjs';
 const MIL_PER_MM = 1 / 0.0254;
@@ -623,7 +624,7 @@ export function assemblyAccess(components,rules){
  }
  return issues;
 }
-export function judgePcbPlacement(snapshot, policy = {}) {
+export function judgePcbPlacement(snapshot, policy = {}, {predictReferenceBoundary=false}={}) {
 	const results = [];
 	let index;
 	try { index = policyIndex(policy); }
@@ -688,7 +689,8 @@ export function judgePcbPlacement(snapshot, policy = {}) {
  if(policy.outerTrackGapMil!==undefined)add(results,'PCB-OUTER-GAP',outerTrackClearance(snapshot.routeLines,policy.outerTrackGapMil));
  if(policy.viaLandGap!==undefined)add(results,'PCB-VIA-LAND',viaLandGaps(snapshot,policy.viaLandGap));
 	if(policy.signalKeepouts?.length)add(results,'PCB-SIGNAL-KEEPOUT',checkSignalKeepouts(snapshot,policy.signalKeepouts),{bodies:policy.signalKeepouts.length});
-	if(policy.referenceCrossings!==undefined)add(results,"PCB-REFERENCE-CROSSINGS",checkReferenceCrossings(snapshot.routeLines||[],policy.referenceCrossings),{});
+	if(policy.referenceWindow)add(results,'PCB-REFERENCE-WINDOW',referenceWindowIssues(snapshot,policy.referenceWindow,predictReferenceBoundary));
+ if(policy.referenceCrossings!==undefined)add(results,"PCB-REFERENCE-CROSSINGS",checkReferenceCrossings(snapshot.routeLines||[],policy.referenceCrossings),{});
 	if(policy.widthClasses!==undefined)add(results,"PCB-WIDTH-CLASSES",checkWidthClasses(snapshot.routeLines||[],policy.widthClasses),{});
 	checkDrc(snapshot, policy, results);
 	const byRef=new Map((snapshot.components||[]).map(c=>[c.ref||c.designator,c]));

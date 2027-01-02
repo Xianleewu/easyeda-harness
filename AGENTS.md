@@ -152,7 +152,7 @@ Treat an identical capture as a reason to consider batching, never as a reusable
 
 For a captured board, check the measured stack before length tuning. Use
 `wf progress --pcb UUID --returns TOP_INNER,BOTTOM_INNER` with repeated `--net`
-to review a group. For open reference pads on an existing single pour, use
+to review a group. For open reference pads on an existing full reference pour, use
 `wf plane-batch --pcb UUID --policy FILE --out NEW_PRIVATE_DIR` once, inspect
 the skipped contacts and reserve signal corridors. Regenerate on source change.
 Prefer net-assigned rounded rectangles or polygons without acute corners for copper.

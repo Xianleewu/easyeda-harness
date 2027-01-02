@@ -133,7 +133,19 @@ export function compileSolids({source,snapshot,records,plan}){
  const target=encode(rows),candidate={...snapshot,routeLines:routeLines(rows),fills:attrs(rows),viaDrills:viaDrills(rows)};
  const next={...policy,solidCopper:[...(rail?.keep??policy.solidCopper??[]),...regions]};
  const report=judgePcbPlacement(candidate,next),diagnostics=[];
- const issues=rail?railIssues(candidate,target,plan,next):validateCopper(candidate,target,plan,null,initial,diagnostics);
+ // Only a via-free outer extension leaves both measured inner planes
+ // untouched. Use the verified baseline contours for that offline check
+ // alone. Never insert a generated cache in the target or skip refill.
+ const preserve=extension&&priorTree&&!stitches.length&&!remove.length&&regions.every(r=>[1,2].includes(r.layer))&&
+   records.filter(r=>r.head.type==='POUR').length===2;
+ if(preserve){
+  const p=policy.referenceWindow;
+  const window=records.find(r=>r.head.type==='POUR'&&r.atom.layerId===16)?.atom;
+  if(!p||p.layer!==16||!window||p.net!==window.netName||!isDeepStrictEqual([p.path],window.path))
+   throw Error('Missing bound secondary reference window');
+ }
+ const checked=preserve?encode([...rows,...records.filter(r=>r.head.type==='POURED')]):target;
+ const issues=rail?railIssues(candidate,target,plan,next):validateCopper(candidate,checked,plan,null,initial,diagnostics);
  if(rail)report.requiresNativeRefillAndDrc=true;
  if(diagnostics.length)report.partialPowerIslands=diagnostics;
  report.results.push({id:'PCB-COPPER',pass:!issues.length,deviations:issues});

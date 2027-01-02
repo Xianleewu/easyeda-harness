@@ -37,7 +37,7 @@ export function verifyOpenTree(net,objects,edges,findings){
 }
 
 export function provePlaneTree(snapshot,source,edges){
- const records=readRecords(source),ref=records.find(r=>r.head.type==='POUR');
+ const records=readRecords(source),ref=records.find(r=>r.head.type==='POUR'&&r.atom.layerId===15)??records.find(r=>r.head.type==='POUR');
  const {netName:net,layerId:layer}=ref.atom;
  if(!net||![15,16].includes(layer)||records.some(({head,atom})=>
    ['PAD','ARC'].includes(head.type)||head.type==='REGION'&&atom.regionType!=='CONSTRAINT'||

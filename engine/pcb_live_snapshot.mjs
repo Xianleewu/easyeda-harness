@@ -1,3 +1,4 @@
+import {referenceWindows} from './pcb_reference_window.mjs';
 import {legendGeometry} from "./pcb_pad_legend.mjs";
 import {trackDocument,timed,trackCapture,trackRatlines} from './efficiency.mjs';
 import {detailedPcbFindings} from './editor_checks.mjs';
@@ -200,7 +201,7 @@ export function buildPcbSnapshot(result,{allowUnoutlined=false,now=new Date().to
 	if(JSON.stringify(sourceIds)!==JSON.stringify(liveIds))throw Error('Incomplete PCB source/component coverage');
 	const outlineSources=extractBoardOutlineSources(result.source),boards=outlineSources.map(boardFromOutlineSource).filter(board=>board&&!board.unsupported);
 	if(boards.length!==1&&!allowUnoutlined)throw Error(`Expected exactly one supported PCB outline, found ${boards.length}`);
-	const snapshot={capturedAt:now,document:result.document,board:boards.length===1?boards[0]:null,
+	const snapshot={referenceWindows:referenceWindows(records),capturedAt:now,document:result.document,board:boards.length===1?boards[0]:null,
 		outlineCoverage:{sourceCount:outlineSources.length,supportedCount:boards.length,complete:outlineSources.length===1&&boards.length===1},
 		fills:records.filter(r=>r.head.type==='FILL'&&solidLayer(r.atom.layerId)).map(r=>({id:r.head.id,...r.atom})),
 		regions:records.filter(r=>r.head.type==='REGION').map(r=>({id:r.head.id,...r.atom})),

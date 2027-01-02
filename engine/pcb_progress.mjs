@@ -137,7 +137,7 @@ export async function boardProgress(dir,args,env=process.env){
       unresolved:edges.filter(e=>[e.from,e.to].some(p=>p.kind==='unresolved')).length,
       groups:groups.length,offset,items:groups.slice(offset,offset+limit),
       nextOffset:offset+limit<groups.length?offset+limit:null}:null};
-  if(m.drc.planeTree?.airwires&&(m.referenceWindows?.length??1)===1)result.planeBatch='wf plane-batch --pcb UUID --policy FILE --out NEW_DIR';
+  if(m.drc.planeTree?.airwires&&(m.referenceWindows?.length??1)<=2)result.planeBatch='wf plane-batch --pcb UUID --policy FILE --out NEW_DIR';
   if(flags.has('--returns')){
     const {returnPaths}=await import('./pcb_return_paths.mjs');
     const {findings,transitions,...summary}=returnPaths(current.source,m,flags.get('--returns'),nets);
