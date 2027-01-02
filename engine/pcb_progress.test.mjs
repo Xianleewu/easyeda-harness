@@ -65,6 +65,23 @@ test('airwire pages show physical endpoints, group by cell and expose missing or
   assert.throws(()=>airwireRows(model),/No captured/);
 });
 
+test('native DRC renumbering preserves multiplicity and reports real object or position changes',t=>{
+  const {model}=capture(t,'project',1);
+  const a={...model.drc.findings[0],globalIndex:'err1',position:{x:1,y:2}};
+  model.drc.findings=[a,{...a,globalIndex:'err2'}];
+  const next=structuredClone(model);
+  next.drc.findings.forEach((r,i)=>r.globalIndex='err'+(90+i));
+  assert.deepEqual(compareBoards(model,next).drc.added,{});
+  next.drc.findings.pop();
+  assert.equal(compareBoards(model,next).drc.removed['No Connection'],1);
+  next.drc.findings[0].position.x=3;
+  const diff=compareBoards(model,next).drc;
+  assert.equal(diff.removed['No Connection'],2);
+  assert.equal(diff.firstAdded.globalIndex,'err90');
+  assert.equal(diff.firstAdded.position.x,3);
+  assert.equal(model.drc.findings[0].globalIndex,'err1');
+});
+
 test('per-net regressions and duplicate copper survive equal totals',t=>{
   const {model}=capture(t,'project',1);
   model.fills=[{id:'old',path:[1,2],layerId:1}];

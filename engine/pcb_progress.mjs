@@ -36,15 +36,15 @@ function geometry(model){
     fills:model.fills.map(withoutId),regions:model.regions.map(withoutId),
     designators:model.designators.map(({id,parent,...row})=>row)};
 }
-function difference(a,b){
+function difference(a,b,identity=key){
   const buckets=new Map(),added=[];
   for(const item of a){
-    const k=key(item);
+    const k=identity(item);
     if(!buckets.has(k))buckets.set(k,[]);
     buckets.get(k).push(item);
   }
   for(const item of b){
-    const bucket=buckets.get(key(item));
+    const bucket=buckets.get(identity(item));
     if(bucket?.length)bucket.pop();
     else added.push(item);
   }
@@ -60,7 +60,15 @@ export function compareBoards(before,after){
       firstAdded:added.length?briefFinding(added[0]):undefined,firstRemoved:removed.length?briefFinding(removed[0]):undefined};
   }
   const drcA=before.drc.findings,drcB=after.drc.findings;
-  const {added,removed}=difference(drcA,drcB);
+  // Native DRC assigns new display indices after a rerun. Compare
+  // the full finding except for that counter. Keep original evidence
+  // (including its index) for any real difference or duplicate.
+  const identity=f=>{
+    if(!/^err\d+$/.test(f.globalIndex))return key(f);
+    const {globalIndex,...finding}=f;
+    return key(finding);
+  };
+  const {added,removed}=difference(drcA,drcB,identity);
   const byNet=m=>tally(m.ratlines.map(e=>e.net));
   let wires=null;
   if(before.ratlines&&after.ratlines){
