@@ -47,7 +47,7 @@ let readBinding=null;
 // A read-only check may outlive its extension socket. A following transaction
 // can recover only the same document/project and exact captured source, never
 // the bridge's active window (which may be a read-only reference project).
-if(!['status','task','efficiency','runbook','brief','batch','progress'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
+if(!['status','task','efficiency','runbook','brief','batch','progress','plane-batch'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
   try{
     const context=JSON.parse(readFileSync(contextPath,'utf8'));
     if(context.document?.uuid===process.env.EASYEDA_DOCUMENT_UUID)
@@ -133,6 +133,13 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 
 const commandStarted=performance.now();
 async function main() {
+  if(cmd==='plane-batch'){
+    const {planeBatch}=await import('./engine/pcb_plane_batch.mjs');
+    const result=planeBatch(outDir,args,repo);
+    console.log(JSON.stringify(result));
+    if(!result.ready)process.exitCode=1;
+    return;
+  }
   if(cmd==='progress'){
     const {boardProgress}=await import('./engine/pcb_progress.mjs');
     console.log(JSON.stringify(await boardProgress(outDir,args)));
@@ -777,7 +784,7 @@ async function main() {
       console.log(stageAdvice(args[1],args[1]!=='schematic'));
       console.log('Review the required rules, check both UUIDs, use only guarded transactions and verify saved readback.');
     }else console.log(RUNBOOK);
-    console.log('PCB 交接用 wf progress --pcb UUID [--before DIR] [--trial DIR --trial-project UUID --cam]；按功能区加 --policy FILE。用 brief --pcb UUID --view airwires 查飞线端点。');
+    console.log('PCB 交接用 wf progress --pcb UUID [--returns TOP_INNER,BOTTOM_INNER] [--before DIR] [--trial DIR --trial-project UUID --cam]；按功能区加 --policy FILE。用 brief --pcb UUID --view airwires 查飞线端点。已有参考面可用 wf plane-batch --pcb UUID --policy FILE --out NEW_DIR 离线批量延展。');
     console.log('PCB 文件夹取证用 wf folder-readback SESSION UUID --pcb --bundle。wf brief --pcb UUID --view nets --view drc；按网络查 tracks、vias、pads。多单元在同一基线上运行 wf batch PLAN --pcb UUID。');
     console.log('仅在授权沙盒使用原生布线。断开后用 wf inspect --route-sandbox SESSION --wait 恢复观察，禁止重复启动。');
     console.log('离线聚焦：node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--limit N] [--offset N]。读取本次完整取证中的局部信息，不签发回执。');
@@ -790,7 +797,7 @@ async function main() {
       for(const hint of recent.hints.slice(0,3))console.log('近期改进建议 · '+hint);
     }catch{console.error('近期效率记录不可读，工作流门禁不受影响。');}
   } else {
-    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--view nets|pads|tracks|vias|drc|airwires] | progress --pcb UUID | batch PLAN --pcb UUID | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
+    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--view nets|pads|tracks|vias|drc|airwires] | progress --pcb UUID [--returns TOP_INNER,BOTTOM_INNER] | plane-batch --pcb UUID --policy FILE --out NEW_DIR | batch PLAN --pcb UUID | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
   }
 }
 const feedback=['audit','review'].includes(cmd)?(await import('./engine/efficiency_report.mjs')).printProjectHint:undefined;

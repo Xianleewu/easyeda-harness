@@ -74,3 +74,39 @@ test('the source copper judge enforces localized width and spacing without chang
  assert.ok(inspect({width:3.99}).includes('copper-dimension'));
  assert.ok(inspect({offset:11.0157}).includes('copper-clearance'));
 });
+
+test('undersize through vias need both a matching native net selector and a bound array escape',()=>{
+ const defaultSize={unit:'mil',minRadius:9,defRadius:12,maxRadius:190,minInner:4,defInner:6,maxInner:120};
+ const pad=(x,y,id)=>({id,number:id,net:id==='1'?'n':'',layer:1,type:0,hole:null,x,y,
+  shape:['ELLIPSE',10,10],specialPad:[],bbox:{minX:x-5,maxX:x+5,minY:y-5,maxY:y+5}});
+ function review(edit){
+  const pads=[pad(85,85,'1'),pad(115,85,'2'),pad(115,115,'3'),pad(85,115,'4')];
+  const s={board,components:[{ref:'X',pads}],routeLines:[],viaDrills:[],fills:[]};
+  const rows=[
+   record('RULE',['RULE','RADIUS','d'],{ruleState:'DEFAULT',ruleContext:defaultSize}),
+   record('RULE',['RULE','RADIUS','p'],{ruleState:'NORMAL',
+    ruleContext:{...defaultSize,minRadius:7,defRadius:7,minInner:3,defInner:3}}),
+   record('RULE_SELECTOR',['RULE_SELECTOR',['NET','n']],{ruleOrder:4,ruleKeyValue:{RADIUS:'p'},copperValue:{},innerPlaneValue:{},parent:null}),
+   record('VIA','v',{netName:'n',centerX:100,centerY:100,viaDiameter:14,holeDiameter:6,
+    viaType:'NORMAL',unusedInnerLayers:[],ruleName:''}),
+   record('POUR','p',{layerId:15,netName:'n'})];
+  edit?.(rows,s);
+  const text=rows.map(t=>JSON.stringify(t.head)+'||'+JSON.stringify(t.atom)).join('|\n');
+  return validateCopper(s,text,{pairs:[],planes:[],lines:[],vias:[]}).filter(f=>f.kind==='copper-dimension');
+ }
+ assert.deepEqual(review(),[]);
+ assert.throws(()=>review(a=>a.push(a[2])),/Duplicate or invalid record ID/);
+ for(const change of [
+  a=>a.splice(2,1),a=>a[2].atom.ruleOrder++,a=>a[2].atom.ruleKeyValue.RADIUS='d',
+  a=>a[1].atom.ruleContext.maxInner++,a=>a[3].atom.centerX++,
+  a=>a[3].atom.holeDiameter=5,a=>a[3].atom.viaType='BLIND',
+  a=>a[3].atom.unusedInnerLayers=[15],a=>a[3].atom.ruleName='other',
+  (_,s)=>s.components[0].pads.pop(),(_,s)=>s.components[0].pads[1].layer=2,
+  (_,s)=>s.components[0].pads[1].shape[0]='RECT',
+  (_,s)=>s.components.push({ref:'Y',pads:s.components[0].pads.splice(2)})
+ ]){
+  const [issue]=review(change);
+  assert.equal(issue.id,'v');
+  assert.equal(issue.n,'n');
+ }
+});

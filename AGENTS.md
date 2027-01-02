@@ -150,6 +150,14 @@ once. Audit and review print one project hint on stderr when enough history exis
 Separate slow editor calls, gaps between commands and repeated failed candidates.
 Treat an identical capture as a reason to consider batching, never as a reusable receipt.
 
+For a captured board, check the measured stack before length tuning. Use
+`wf progress --pcb UUID --returns TOP_INNER,BOTTOM_INNER` with repeated `--net`
+to review a group. For open reference pads on an existing single pour, use
+`wf plane-batch --pcb UUID --policy FILE --out NEW_PRIVATE_DIR` once, inspect
+the skipped contacts and reserve signal corridors. Regenerate on source change.
+Prefer net-assigned rounded rectangles or polygons without acute corners for copper.
+See the [offline board guide](docs/getting-started.en.md#pcb-progress).
+
 For a recurring rule, rollback or costly step, reproduce it with a generic fixture,
 improve the corresponding primitive or diagnostic and add a regression test. Compare
 call counts and timings under the same gates, record the reusable lesson here or in

@@ -142,6 +142,9 @@ export function compilePcbLayout({source,snapshot,plan}){
   return {source:target,snapshot:evidence,policy,restoreSolids:{fills,vias,...(failed.completeRail?{undoRail:true}:{})},
    baselineReport:judgePcbPlacement(snapshot,policy),report:judgePcbPlacement(evidence,policy)};
  }
+ if(plan.kind==='solidCopper'&&plan.planeSourceHash!==undefined&&
+    (plan.planeProject!==snapshot.document.parentProjectUuid||plan.planeSourceHash!==pcbHash(canonicalPcbSource(source))))
+  throw Error('Plane batch source changed. Regenerate from the current capture.');
  if(plan.kind==='solidCopper')return compileSolids({source,snapshot,records,plan});
  if(plan.kind==='mountingHoles')return compileMounting(source,snapshot,plan);
  if(plan.kind==='model')return compileModel(source,snapshot,plan);

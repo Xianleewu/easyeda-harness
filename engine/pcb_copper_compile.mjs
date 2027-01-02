@@ -1,7 +1,7 @@
 import {padInteriorTees,coalesceTracks,routeEdit,routeDelta,projectReconnected,joinTrackExtensions} from './pcb_route_edit.mjs';
 import {routeLines} from './pcb_route_limits.mjs';
 import {arcPieces} from './pcb_arcs.mjs';
-import {constraintFields,fieldForLine,fieldPadGap} from './pcb_constraint_fields.mjs';
+import {arrayViaProfile,constraintFields,fieldForLine,fieldPadGap} from './pcb_constraint_fields.mjs';
 import {mountingKeepout} from './pcb_mounting.mjs';
 import {fillGeometry,recessSolids,solidLayer,anchoredPlaneIssues} from './pcb_solid.mjs';
 import {projectSwap,projectNetlistRepair} from './pcb_catalog_swap.mjs';
@@ -90,7 +90,7 @@ export function validateCopper(snapshot,source,plan,repair,initialSolids=false,d
   const matrix=spacing?.find(r=>r.isOpen&&r.layerId===layer)??spacing?.find(r=>r.isOpen&&r.layerId===1);
   return Math.max(5.9843,matrix?.content?.[6]?.[0]??0);
  };
- const size=rows.find(r=>r.head.type==='RULE'&&r.head.id?.startsWith('["RULE","RADIUS",')&&r.atom.ruleState==='DEFAULT')?.atom.ruleContext;
+ const defaultSize=rows.find(r=>r.head.type==='RULE'&&r.head.id?.startsWith('["RULE","RADIUS",')&&r.atom.ruleState==='DEFAULT')?.atom.ruleContext;
  for(const {head:{type,id},atom:a} of rows){
   if(type==='FILL'&&solidLayer(a.layerId)&&a.layerId>2){
    if(!allowed.includes(a.layerId)||!rows.some(r=>r.head.type==='LAYER'&&r.atom.layerId===a.layerId&&
@@ -113,6 +113,7 @@ export function validateCopper(snapshot,source,plan,repair,initialSolids=false,d
   if(type==='POUR'){if(l===15||six&&l===18||!six&&plan.planes?.[0]?.[1]===16&&l===16)planes.add(n);poured.set(l,n);continue;}
   const via=type==='VIA',x=via?a.centerX:a.startX,y=via?a.centerY:a.startY,X=via?x:a.endX,Y=via?y:a.endY;
   const r=(via?a.viaDiameter:a.width)/2;
+  const size=via&&r===7?arrayViaProfile(rows,a,snapshot.components,circularLand)??defaultSize:defaultSize;
   const field=type==='LINE'&&fields.length?fieldForLine(fields,{l,x,y,X,Y,r}):undefined;
   if(!finite(x,y,X,Y,r)||!inside(snapshot.board.bbox,x,y,r+11.811)||!inside(snapshot.board.bbox,X,Y,r+11.811)||
      (via?(!finite(a.holeDiameter)||!size||a.holeDiameter<2*size.minInner||a.holeDiameter>2*size.maxInner||r<size.minRadius||r>size.maxRadius||2*r-a.holeDiameter<8):2*r<(field?.minWidth??5)||r>50))

@@ -97,17 +97,19 @@ export function workGroups(edges,policy={}){
 }
 
 export async function boardProgress(dir,args,env=process.env){
-  const flags=new Map();
+  const flags=new Map(),nets=new Set();
   for(let i=0;i<args.length;){
     const name=args[i++];
-    if(flags.has(name)||!['--pcb','--policy','--before','--trial','--trial-project','--cam','--limit','--offset'].includes(name))
+    if(flags.has(name)||!['--pcb','--policy','--before','--trial','--trial-project','--cam','--returns','--net','--limit','--offset'].includes(name))
       throw Error('Unknown or repeated progress option '+name);
     const value=name==='--cam'?true:args[i++];
     if(!value||String(value).startsWith('--'))throw Error('Missing '+name+' value');
-    flags.set(name,value);
+    if(name==='--net')nets.add(value);
+    else flags.set(name,value);
   }
   const pcb=flags.get('--pcb'),trial=flags.get('--trial'),project=flags.get('--trial-project');
   const limit=Number(flags.get('--limit')??5),offset=Number(flags.get('--offset')??0);
+  if(nets.size&&!flags.has('--returns'))throw Error('Use --net with --returns');
   if(!pcb||!!trial!==!!project||(!trial&&flags.has('--cam'))||!Number.isSafeInteger(limit)||limit<1||limit>50||
      !Number.isSafeInteger(offset)||offset<0)throw Error('Expected progress --pcb UUID [--before DIR] [--trial DIR --trial-project UUID [--cam]] [--limit 1..50] [--offset N]');
   const current=boundCapture(dir,{pcb},env),m=current.model;
@@ -127,6 +129,17 @@ export async function boardProgress(dir,args,env=process.env){
       unresolved:edges.filter(e=>[e.from,e.to].some(p=>p.kind==='unresolved')).length,
       groups:groups.length,offset,items:groups.slice(offset,offset+limit),
       nextOffset:offset+limit<groups.length?offset+limit:null}:null};
+  if(m.drc.planeTree?.airwires&&(m.referenceWindows?.length??1)===1)result.planeBatch='wf plane-batch --pcb UUID --policy FILE --out NEW_DIR';
+  if(flags.has('--returns')){
+    const {returnPaths}=await import('./pcb_return_paths.mjs');
+    const {findings,transitions,...summary}=returnPaths(current.source,m,flags.get('--returns'),nets);
+    const page=rows=>({count:rows.length,offset,items:rows.slice(offset,offset+limit),
+      nextOffset:offset+limit<rows.length?offset+limit:null});
+    result.returns={...summary,byKind:Object.fromEntries([...new Set(findings.map(f=>f.kind))].map(kind=>
+      [kind,tally(findings.filter(f=>f.kind===kind).map(f=>f.net))])),
+      edgeBand:tally(findings.filter(f=>f.edgeBand).map(f=>f.net)),
+      findings:page(findings),transitions:page(transitions)};
+  }
   if(flags.has('--before')){
     const before=boundCapture(flags.get('--before'),{pcb},{...env,EASYEDA_PROJECT_UUID:m.document.parentProjectUuid}).model;
     requireNative(before);

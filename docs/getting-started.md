@@ -292,6 +292,17 @@ node wf.mjs batch "$PLAN" --pcb "$PCB_UUID"
 <a id="pcb-progress"></a>
 ## 10. 整板进度和复读差异
 
+确认物理叠层后，按顶层、底层顺序指定相邻内层编号，整组检查回流。重复 `--net` 可选多条信号，省略则检查所有外层线。
+
+```bash
+node wf.mjs progress --pcb "$PCB_UUID" --returns "$TOP_INNER,$BOTTOM_INNER" --net "$SIGNAL"
+node wf.mjs plane-batch --pcb "$PCB_UUID" --policy "$POLICY" --out "$NEW_PRIVATE_DIR"
+```
+
+- 核对缺失网络、分组统计、开窗位置和换层点，用 `--limit`、`--offset` 翻页。仅对两面线段端点都命中过孔中心的换层点，给出最近参考过孔中心距。按完整线宽投影到原生重铺轮廓，边缘可能多报。先用 CAM 复核 `edgeBand` 再决定返工。缺少参考覆铜表示该层未捕获指定网络的 POUR，另查其他铜。回流、时延、阻抗和实际连通性仍需独立验证。
+- 批量延展要求布局阶段策略、单个已验证的参考面及匹配的实体铜与端点。只加局部圆角矩形，接合处容纳直径 6 mil 的圆，不加过孔。已识别的约束区双面保留。可重复 `--ref` 限定位号。用 `--reserve FILE` 补充尚未建模的信号走廊，JSON 数组每项含 `minX,minY,maxX,maxY`，单位 mil。
+- 输出到仓库外的新私有目录。查 `diagnostics.json` 中的阻塞对象，只有离线门禁全绿且偏差下降才生成 `plan.json`。复核设计意图后走 `wf check --pcb UUID --plan PLAN` 和已授权的 `wf commit PLAN --pcb UUID`。板源改变后重新生成。仍需原生重铺、DRC、保存重开、同步和复读，按实际飞线减少量判断进展。
+
 用一次 `wf progress --pcb UUID` 查看当前 `EASYEDA_ARTIFACT_DIR` 的已绑定快照。它只读离线证据。先核对工程、文档和时间。下列选项可按需要组合。
 
 ```bash

@@ -68,3 +68,38 @@ export function fieldPadGap(line,pad){
  if(f&&b&&pad.circle&&pad.l===f.layer&&b.minX>=f.left&&b.maxX<=f.right&&
     b.minY>=f.bottom&&b.maxY<=f.top)return f.padGap;
 }
+
+// Native net selectors can assign a smaller through-via profile. Recognize
+// only the measured 14/6 process inside a four-land escape, never as a new
+// board default. Validate the pad geometry separately from the rule name.
+export function arrayViaProfile(records,via,components,circle){
+ const {netName:net,centerX:x,centerY:y}=via;
+ if(!net||via.viaType!=='NORMAL'||via.viaDiameter!==14||via.holeDiameter!==6||
+    via.ruleName!==''||!same(via.unusedInnerLayers,[]))return;
+ const selectors=records.filter(r=>r.head.type==='RULE_SELECTOR'&&
+  r.head.id===JSON.stringify(['RULE_SELECTOR',['NET',net]]));
+ const name=selectors[0]?.atom.ruleKeyValue?.RADIUS;
+ if(selectors.length!==1||!name||typeof name!=='string'||
+    !same(selectors[0].atom,{ruleOrder:4,ruleKeyValue:{RADIUS:name},copperValue:{},innerPlaneValue:{},parent:null}))return;
+ const rules=records.filter(r=>r.head.type==='RULE'&&r.head.id?.startsWith('["RULE","RADIUS",'));
+ const defaults=rules.filter(r=>r.atom.ruleState==='DEFAULT');
+ const local=rules.filter(r=>r.head.id===JSON.stringify(['RULE','RADIUS',name]));
+ const base=defaults[0]?.atom.ruleContext;
+ if(defaults.length!==1||local.length!==1||base?.unit!=='mil'||base.minRadius!==9||base.minInner!==4||
+    !(base.maxRadius>=base.defRadius&&base.defRadius>=9&&base.maxInner>=base.defInner&&base.defInner>=4))return;
+ const ruleContext={...base,minRadius:7,defRadius:7,minInner:3,defInner:3};
+ if(!same(local[0].atom,{ruleState:'NORMAL',ruleContext}))return;
+ for(const component of components){
+  for(const layer of [1,2]){
+   const near=component.pads.filter(p=>p.layer===layer).flatMap(p=>{
+    const c=circle(p);
+    if(!c||Math.hypot(c.x-x,c.y-y)>24)return [];
+    return [{net:p.net,dx:c.x-x,dy:c.y-y}];
+   });
+   if(near.length!==4||!near.some(t=>t.net===net))continue;
+   const pitch=near.map(t=>Math.abs(t.dx)).concat(near.map(t=>Math.abs(t.dy)));
+   if(Math.min(...pitch)>0&&Math.max(...pitch)-Math.min(...pitch)<=.2&&
+      new Set(near.map(t=>[Math.sign(t.dx),Math.sign(t.dy)].join())).size===4)return ruleContext;
+  }
+ }
+}

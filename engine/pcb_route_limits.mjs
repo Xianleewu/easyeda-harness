@@ -174,7 +174,7 @@ export function checkLengthGroups(lines,groups){
 
 // Project the complete trace width onto the designated reference layer.
 // This finds foreign tracks in the return path, not all possible plane voids.
-function closestProjection(a,b){
+export function closestProjection(a,b){
  const ax=a.X-a.x,ay=a.Y-a.y,bx=b.X-b.x,by=b.Y-b.y;
  const dx=b.x-a.x,dy=b.y-a.y,det=ax*by-ay*bx;
  if(det){
