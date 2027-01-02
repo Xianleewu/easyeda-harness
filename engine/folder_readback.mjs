@@ -143,8 +143,13 @@ export async function readFolderPcb(session,uuid,outDir,options={}){
   const exported=options.bundle?validateBoardNetlist(document,document,netlists,uuid,snapshot):undefined;
   if(exported)data.netlistHash=digest(JSON.stringify(exported));
   writeFileSync(path.join(outDir,'pcb-readback.json'),JSON.stringify(data),{mode:0o600});
+  let fabrication;
+  if(options.gerber){
+    const {exportFolderGerber}=await import('./pcb_route_export.mjs');
+    fabrication=await exportFolderGerber({document,read:(code)=>read(code,'gerber'),outDir,session,capturedSource:data.source});
+  }
   const summary=publishFolder(outDir,snapshot,{policy:options.policy,exported,origin:options.origin});
-  return {document,components:snapshot.components.length,drc:snapshot.drc.findings.length,...summary};
+  return {document,components:snapshot.components.length,drc:snapshot.drc.findings.length,ratlines:snapshot.ratlines?.length??null,fabrication,...summary};
 }
 
 export function folderCommand(cmd,args,outDir) {

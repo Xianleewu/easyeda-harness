@@ -243,3 +243,19 @@ node wf.mjs batch "$PLAN" --pcb "$PCB_UUID"
 Only use an authorized disposable `RouteSandbox-*` folder. Native routing transactions monitor the original job automatically. Polling grows from 1.5 to 10 seconds with a default budget of 1800 seconds. `--timeout` accepts 1 to 86400 seconds. An in-flight CLI call can exceed the budget. A timeout leaves the worker alone. After interruption use `node wf.mjs inspect --route-sandbox "$SESSION" --wait --timeout 1800` in the original artifact directory. See `routing-experiment/monitor.json` for the last observation and the adjacent terminal logs and pair failures. Timeout, lost identity, partial completion and failure exit nonzero. Never resubmit an uncertain operation.
 
 On completion inspect the returned `briefDir`, `route-report.json` and `copper-audit.json`. Recovery collects a separate observation without rebuilding copper, saving or publishing. For old jobs with `planBound: false` only generic checks apply. If the plan required a rebuild, investigate any missing rebuild confirmation. `wf efficiency --days 7` reports closely spaced folder reads and the time spent sleeping between polls.
+
+<a id="pcb-progress"></a>
+## 10. Board progress and readback differences
+
+Run `wf progress --pcb UUID` against a bound capture in `EASYEDA_ARTIFACT_DIR`. Verify the project, board and timestamp. The following offline options can be combined.
+
+```bash
+node wf.mjs progress --pcb "$PCB_UUID" --before "$BASELINE" --policy "$POLICY"
+node wf.mjs brief --pcb "$PCB_UUID" --view airwires --ref "$REF" --limit 20
+node wf.mjs progress --pcb "$PCB_UUID" --trial "$TRIAL" --trial-project "$TRIAL_PROJECT_UUID" --cam
+```
+
+- `--before` requires an earlier bound capture of the same board in the same project. Preserve a separate baseline before starting a transaction, which invalidates the old binding in its working directory. Review changes to board geometry, placement, pads, pin nets, copper, legends, DRC and per-net airwire counts. Equal totals can hide regressions.
+- `--policy` groups native airwires by `cells[].members` in a placement policy. Without a policy the groups use component references. Page groups with `--limit` and `--offset`. Use a brief for individual endpoints. Airwire and DRC counts measure different things. `null` denotes missing evidence. Investigate `unresolved` endpoints separately.
+- `--trial` compares an existing independent capture of the same board UUID in an explicitly named project. `--cam` also needs system `unzip` and source-bound `fabrication.zip` exports with their proofs on both sides. For authorized folder work use `wf folder-readback SESSION UUID --pcb --bundle --gerber` in a fresh directory. Each changed layer retains a first difference. `sameSelectedOperations` helps diagnose simple aperture renumbering. It cannot prove physical equivalence or replace layer, drill, stack and electrical checks.
+- `pace` uses up to one day of local same-document events, splitting at 30-minute inactivity and merging overlapping commands. Time outside workflow commands includes other tools, waits and human input. Three captures with no verified write for 15 minutes or an hour of observed work prompt a checkpoint. The one-hour target never stops verification or changes gates. Disabling local efficiency logs disables this timing.

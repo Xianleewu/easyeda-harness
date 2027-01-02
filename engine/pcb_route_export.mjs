@@ -117,7 +117,7 @@ export async function exportPcbManufacturing(options,format) {
  return storeManufacturing(options,format,capture);
 }
 
-export async function exportFolderGerber({document,read,outDir,session}) {
+export async function exportFolderGerber({document,read,outDir,session,capturedSource}) {
  if(!session||!document?.uuid||document.documentType!==3||!document.parentProjectUuid||!document.tabId)
   throw Error('Missing folder PCB identity');
  const result=await read(`
@@ -135,6 +135,8 @@ export async function exportFolderGerber({document,read,outDir,session}) {
   throw Error('Folder PCB changed during export');
  const doc=readRecords(result.before).find(r=>r.head.type==='DOCHEAD')?.atom;
  if(doc?.uuid!==document.uuid||doc.docType!=='PCB')throw Error('Folder PCB source mismatch');
+ if(capturedSource!==undefined&&canonicalPcbSource(result.before)!==canonicalPcbSource(capturedSource))
+  throw Error('Folder PCB changed between capture and Gerber export');
  return storeManufacturing({outDir},'gerber',{result,document,expectedSource:result.before,session});
 }
 

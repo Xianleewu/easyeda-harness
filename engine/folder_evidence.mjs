@@ -5,6 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {buildBrief,nativeRows,nativeOpens,parseArgs,publishBrief} from './design_brief.mjs';
 import {judgePcbPlacement} from './pcb_placement_qc.mjs';
 import {buildPcbSnapshot} from './pcb_live_snapshot.mjs';
+import {captureHint} from './pcb_pace.mjs';
 import {trackDocument,trackRules} from './efficiency.mjs';
 
 // PCB exports can omit projectId. Require the live document guard AND a
@@ -69,7 +70,7 @@ export function publishFolder(dir,snapshot,{policy={},report=judgePcbPlacement(s
   publishBrief(dir,true,true);
   trackDocument(snapshot.document);
   trackRules(report);
-  return {briefDir:path.resolve(dir),connectivity:context.connectivity,deviationCount:report.deviationCount,
+  return {briefDir:path.resolve(dir),paceHint:captureHint(snapshot),connectivity:context.connectivity,deviationCount:report.deviationCount,
     failedRules:context.actionQueue.map(q=>q.id)};
 }
 

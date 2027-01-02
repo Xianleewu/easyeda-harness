@@ -6,10 +6,21 @@ After full capture, use `node wf.mjs brief` (PCB adds `--pcb UUID`) with repeate
 pagination. Use `--delta` on either offline compiler to spot new findings. Full evidence,
 the original gates and the acceptance requirements below remain mandatory.
 
+For a PCB design, aim for a verified result within an hour. Establish mechanical
+limits, connector orientation, alignment, stack, process limits and power budget
+from existing evidence early. Group unresolved user choices before routing.
+Use `wf progress --pcb UUID [--policy FILE] [--before DIR]` after capture or
+reopening. Compare an earlier bound capture of the same board. Query multiple
+`--view airwires --net NET` selectors together. Plan complete endpoint groups
+and review cross-group constraints before another live cycle. Preserve each
+baseline in a separate private directory. Never clone a board solely for a
+comparison. A `paceHint` is a prompt to resolve the largest blocker and report
+the remaining scope. Time targets never waive a gate or authorize another write.
+
 For folder PCB work read the [agent workflow](docs/getting-started.en.md#folder-batch).
 Use one `wf folder-readback SESSION UUID --pcb --bundle` when both snapshot and
 netlist are needed. Query the returned `briefDir` with `wf brief --pcb UUID`.
-Combine repeated `--view nets|pads|tracks|vias|drc` and `--ref REF --pad NUMBER`.
+Combine repeated `--view nets|pads|tracks|vias|drc|airwires` and `--ref REF --pad NUMBER`.
 Start a multi-cell placement with `wf batch PLAN --pcb UUID`. Use the full
 board and per-cell reports before binding the exact passing plan. A folder
 capture or a batch cannot authorize a write. For an existing native sandbox

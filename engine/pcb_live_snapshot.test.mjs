@@ -73,3 +73,43 @@ test('PCB batch guard catches a tab switch before fetching source',async()=>{
  const eda={dmt_SelectControl:{getCurrentDocumentInfo:async()=>({...doc,tabId:'other'})}};
  await assert.rejects(readPcbBatches(doc,code=>new (Object.getPrototypeOf(async function(){}).constructor)('eda',code)(eda)),/PCB window changed/);
 });
+
+test('bounded pad concurrency preserves all pins and packs validated ratline pages with DRC',async()=>{
+ const doc={documentType:3,uuid:'board',parentProjectUuid:'project',tabId:'tab'};
+ const source='{"type":"COMPONENT","id":"one"}||{}|';
+ const pins=Array.from({length:333},(_,i)=>({getState_PrimitiveId:()=>String(i),getState_PadNumber:()=>i,
+  getState_Net:()=>'',getState_X:()=>i,getState_Y:()=>1,getState_Layer:()=>1,getState_PadType:()=>0,getState_Hole:()=>null}));
+ const part={getState_PrimitiveId:()=>'one',getState_Designator:()=>'part',getState_X:()=>0,getState_Y:()=>0,
+  getState_Layer:()=>1,getState_Rotation:()=>0,getAllPins:()=>pins};
+ let running=0,peak=0,pageCalls=0,bad=false;
+ const stages=[];
+ const eda={dmt_SelectControl:{getCurrentDocumentInfo:()=>doc},sys_FileManager:{getDocumentSource:()=>source},
+  pcb_Primitive:{getPrimitivesBBox:async ([id])=>{
+   running++;peak=Math.max(peak,running);
+   if(Number(id)%3===0)await new Promise(r=>setImmediate(r));
+   running--;return {x:0,y:0,width:1,height:1};
+  }},
+  pcb_PrimitiveComponent:{getAll:()=>[part]},pcb_PrimitiveAttribute:{getAll:()=>[]},
+  pcb_Net:{getNetlist:()=> 'export'},
+  pcb_Drc:{checkDetailed:()=>({violations:[],state:'passed',totalCount:0,failedItems:0})},
+  pcb_Document:{getCalculatingRatlineStatus:()=> 'active',getRatlines:({cursor=0,limit})=>{
+   pageCalls++;
+   const hasMore=cursor+limit<274;
+   return {total:bad&&cursor===100?275:274,hasMore,nextCursor:hasMore?cursor+limit:null,
+    items:Array.from({length:Math.min(limit,274-cursor)},(_,i)=>({primitiveId:cursor+i}))};
+  }}};
+ const run=()=>readPcbBatches(doc,async(code,stage)=>{
+  stages.push(stage);
+  return new (Object.getPrototypeOf(async function(){}).constructor)('eda',code)(eda);
+ },32,{includeNetlist:true,initialSource:source});
+ const result=await run();
+ assert.equal(peak,16);
+ assert.equal(result.components[0].pads.length,333);
+ assert.deepEqual(result.components[0].pads.map(p=>p.number),pins.map((p,i)=>i));
+ assert.equal(pageCalls,3);
+ assert.deepEqual(stages,['geometry-0','DRC']);
+ assert.equal(result.ratlines.length,274);
+ assert.equal(result.netlists,'export');
+ bad=true;
+ await assert.rejects(run(),/ratline total/);
+});

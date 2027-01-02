@@ -288,3 +288,19 @@ node wf.mjs batch "$PLAN" --pcb "$PCB_UUID"
 只用于明确授权的一次性 `RouteSandbox-*` 文件夹。原生布线事务启动后自动观察同一任务。轮询间隔由 1.5 秒增长到 10 秒，默认预算 1800 秒，`--timeout` 接受 1 到 86400 秒，进行中的 CLI 调用可以超过预算。超时不取消后台任务。中断后在原取证目录运行 `node wf.mjs inspect --route-sandbox "$SESSION" --wait --timeout 1800`。该命令只观察和回读。终态日志和失败线对保存在 `routing-experiment/`，`monitor.json` 记录最近一次观察。超时、失联、失败和部分完成均返回非零。不要重发原操作。
 
 完成后查看返回的 `briefDir`、`route-report.json` 和 `copper-audit.json`。恢复时单独保存结果。旧任务缺少计划绑定时 `planBound` 为假，复查只用通用策略。若原计划要求重铺铜，`rebuildVerified` 为假时须单独核实。恢复不会重铺铜、保存或发布。用 `wf efficiency --days 7` 查看短间隔回读和轮询等待。等待时间仅统计轮询间隔。
+
+<a id="pcb-progress"></a>
+## 10. 整板进度和复读差异
+
+用一次 `wf progress --pcb UUID` 查看当前 `EASYEDA_ARTIFACT_DIR` 的已绑定快照。它只读离线证据。先核对工程、文档和时间。下列选项可按需要组合。
+
+```bash
+node wf.mjs progress --pcb "$PCB_UUID" --before "$BASELINE" --policy "$POLICY"
+node wf.mjs brief --pcb "$PCB_UUID" --view airwires --ref "$REF" --limit 20
+node wf.mjs progress --pcb "$PCB_UUID" --trial "$TRIAL" --trial-project "$TRIAL_PROJECT_UUID" --cam
+```
+
+- `--before` 指向同一工程同一 PCB 的较早完整取证目录。提前保留独立基线，写事务会使当前目录的旧绑定失效。比较器统计板框、器件、焊盘、网络、走线、过孔、铜区、标注与 DRC 的增减，并列出各网飞线数量变化。相同总数也可能有新增问题。
+- `--policy` 读取布局策略里的 `cells[].members`，按飞线两端的功能区分组，省略时按器件分组。`--limit` 和 `--offset` 控制分组分页。飞线是原生程序给出的待连边，和 DRC 记录数不一定相同。`null` 表示未采集，`unresolved` 表示无法唯一定位的对象。禁止当作零错误。移动器件或缩板后先核对网络及走线变化，再判断哪些工作仍能保留。
+- `--trial` 只比较已经存在且目标 PCB UUID 相同的独立副本，必须显式指定副本工程。`--cam` 另需系统 `unzip` 和两边与源码匹配的 `fabrication.zip` 及其证明文件。已有授权的文件夹可用 `wf folder-readback SESSION UUID --pcb --bundle --gerber` 一次采集。逐层保留首处差异。简单光圈重编号会附加 `sameSelectedOperations` 提示。此提示不能代替制造层几何、叠层、钻孔和电气复核。对比不签发回执。
+- `pace` 从最近一天的本地日志中按同一文档统计相邻间隔不超过 30 分钟的连续工作段，合并并发命令。命令外时间含其他工具、思考、等待和人工沟通。连续 15 分钟无已验证写入且至少三次取证，或观察满一小时，采集摘要会提示复盘。目标是一小时内优先交付已验证结果，不自动停止或跳过原有门禁。关闭效率日志时不计算该字段。

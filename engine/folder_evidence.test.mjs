@@ -28,7 +28,7 @@ const eda={
  sys_FileManager:{getDocumentSource:()=>source},
  pcb_Drc:{checkDetailed:()=>({totalCount:1,failedItems:0,state:'failed',violations:[{errorType:'Connection Error',net:'signal'}]})},
  pcb_Net:{getNetlist:()=>JSON.stringify({projectId:'project',components:{part:{props:{Designator:'item',Footprint:'land'},pinInfoMap:{1:{net:env.BAD?'other':'signal'}}}}})},
- pcb_Document:{getAutoJobLog:()=>({logs:[]}),getAutoJobStatus:id=>({jobId:id,state:env.STATE||'completed'})}
+ pcb_Document:{getCalculatingRatlineStatus:()=> 'active',getRatlines:()=>({items:[],total:0}),getAutoJobLog:()=>({logs:[]}),getAutoJobStatus:id=>({jobId:id,state:env.STATE||'completed'})}
 };
 (async()=>{
  const code=args.at(-1);

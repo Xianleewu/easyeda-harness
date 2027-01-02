@@ -106,5 +106,6 @@ test('folder CAM read binds the session and checks native PCB source on both sid
  for(const edit of [r=>r.document={...document,tabId:'else'},r=>r.after+='|\n{"type":"NET","id":"delta"}||{"name":"other"}']){
   await assert.rejects(exportFolderGerber({...opts,read:async s=>{const r=await opts.read(s);edit(r);return r;}}),/changed/);
  }
+ await assert.rejects(exportFolderGerber({...opts,capturedSource:'{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"different"}|'}),/between capture/);
  const proof=await exportFolderGerber(opts);assert.equal(proof.session,'private');assert.equal(proof.manufacturingAccepted,false);
 });

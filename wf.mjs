@@ -47,7 +47,7 @@ let readBinding=null;
 // A read-only check may outlive its extension socket. A following transaction
 // can recover only the same document/project and exact captured source, never
 // the bridge's active window (which may be a read-only reference project).
-if(!['status','task','efficiency','runbook','brief','batch'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
+if(!['status','task','efficiency','runbook','brief','batch','progress'].includes(cmd)&&workflowWindowId&&process.env.EASYEDA_DOCUMENT_UUID){
   try{
     const context=JSON.parse(readFileSync(contextPath,'utf8'));
     if(context.document?.uuid===process.env.EASYEDA_DOCUMENT_UUID)
@@ -133,6 +133,11 @@ Gateway 空在线窗口新建工程（指定 EASYEDA_WINDOW_ID）：独立取证
 
 const commandStarted=performance.now();
 async function main() {
+  if(cmd==='progress'){
+    const {boardProgress}=await import('./engine/pcb_progress.mjs');
+    console.log(JSON.stringify(await boardProgress(outDir,args)));
+    return;
+  }
   if(cmd==='brief'){
     const view=args.includes('--archive')?
       (await import('./engine/folder_evidence.mjs')).archiveBrief(outDir,args.filter(a=>a!=='--archive')):
@@ -203,12 +208,14 @@ async function main() {
     prepareArtifacts();
     const {readFolderPcb}=await import('./engine/folder_readback.mjs');
     const bundle=args[3]==='--bundle';
-    if(bundle?(args.length!==4&&!(args.length===6&&args[4]==='--policy')):
+    const gerber=bundle&&args[4]==='--gerber';
+    const rest=args.slice(gerber?5:4);
+    if(bundle?(rest.length&&!(rest.length===2&&rest[0]==='--policy')):
       (args.length!==3&&!(args.length===4&&['--netlist-only','--ratlines-only','--gerber'].includes(args[3]))))
-      throw Error('Expected --pcb [--bundle [--policy file] | --netlist-only | --ratlines-only | --gerber]');
+      throw Error('Expected --pcb [--bundle [--gerber] [--policy file] | --netlist-only | --ratlines-only | --gerber]');
     if(bundle)invalidateBrief(outDir,true);
-    const policy=args[4]==='--policy'?JSON.parse(readFileSync(args[5],'utf8')):{};
-    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,{bundle,policy,
+    const policy=rest.length?JSON.parse(readFileSync(rest[1],'utf8')):{};
+    console.log(JSON.stringify(await readFolderPcb(args[0],args[1],outDir,{bundle,gerber,policy,
       netlistOnly:args[3]==='--netlist-only',ratlinesOnly:args[3]==='--ratlines-only',gerberOnly:args[3]==='--gerber'})));
   }else if(cmd==='api'&&args[0]==='--reopen-current-pcb'&&args.length===1){
     const {reopenCheckpoint}=await import('./engine/pcb_checkpoint.mjs');
@@ -588,7 +595,8 @@ async function main() {
       if(!result.placementAccepted)process.exitCode=1;
     }
     publishBrief(outDir,true);
-    console.log(JSON.stringify({document:snapshot.document,components:snapshot.components.length,outline:snapshot.outlineCoverage,
+    const {captureHint}=await import('./engine/pcb_pace.mjs');
+    console.log(JSON.stringify({document:snapshot.document,ratlines:snapshot.ratlines?.length??null,paceHint:captureHint(snapshot),components:snapshot.components.length,outline:snapshot.outlineCoverage,
       drc:snapshot.drc.findings.length,deviations:report.deviationCount,queue:context.actionQueue.map(r=>({id:r.id,count:r.deviations.length})),context:path.join(outDir,'pcb-context.json')},null,2));
     if(!report.deterministicPass){trackOutcome('blocked');process.exitCode=1;}
     else if(cmd==='audit')trackOutcome('review-pending');
@@ -769,6 +777,7 @@ async function main() {
       console.log(stageAdvice(args[1],args[1]!=='schematic'));
       console.log('Review the required rules, check both UUIDs, use only guarded transactions and verify saved readback.');
     }else console.log(RUNBOOK);
+    console.log('PCB 交接用 wf progress --pcb UUID [--before DIR] [--trial DIR --trial-project UUID --cam]；按功能区加 --policy FILE。用 brief --pcb UUID --view airwires 查飞线端点。');
     console.log('PCB 文件夹取证用 wf folder-readback SESSION UUID --pcb --bundle。wf brief --pcb UUID --view nets --view drc；按网络查 tracks、vias、pads。多单元在同一基线上运行 wf batch PLAN --pcb UUID。');
     console.log('仅在授权沙盒使用原生布线。断开后用 wf inspect --route-sandbox SESSION --wait 恢复观察，禁止重复启动。');
     console.log('离线聚焦：node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--limit N] [--offset N]。读取本次完整取证中的局部信息，不签发回执。');
@@ -781,7 +790,7 @@ async function main() {
       for(const hint of recent.hints.slice(0,3))console.log('近期改进建议 · '+hint);
     }catch{console.error('近期效率记录不可读，工作流门禁不受影响。');}
   } else {
-    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--view nets|pads|tracks|vias|drc] | batch PLAN --pcb UUID | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
+    console.log('用法: node wf.mjs brief [--pcb UUID] [--ref REF] [--net NET] [--rule ID] [--view nets|pads|tracks|vias|drc|airwires] | progress --pcb UUID | batch PLAN --pcb UUID | efficiency [--days N] [--json] | status [--gateway | --verify] | lint | check --drc|--netlist|--unrouted | task <id> | audit | review <private-review.json> | render [out.png] | watch <t.mjs> [--port 4173] | catalog <C编号...> | commit <t.mjs> | api <private-plan.mjs> | quick <transform.mjs> | fix --category <auto|flag-orientation|annotation-overlap|module-alignment|bias-orientation|support-bridge|divider-junction|local-clamp|resonator-cell|cell-flow|supply-return> | seed <private-device-manifest.json> | pcb-sync --pcb <uuid> [--native|--gateway] [--footprint-map file.json] | runbook');
   }
 }
 const feedback=['audit','review'].includes(cmd)?(await import('./engine/efficiency_report.mjs')).printProjectHint:undefined;

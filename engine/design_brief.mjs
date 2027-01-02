@@ -3,6 +3,7 @@
 import {createHash} from 'node:crypto';
 import {readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
+import {airwireRows} from './pcb_airwires.mjs';
 import {trackLength} from './pcb_arcs.mjs';
 
 const hash=text=>createHash('sha256').update(text).digest('hex');
@@ -57,7 +58,7 @@ export function parseArgs(args){
     if(!value?.trim()||value.startsWith('--'))throw Error('Missing value for '+flag);
     if(flag==='--ref')filters.refs.add(value);
     else if(flag==='--pin'||flag==='--pad')filters.pins.add(value);
-    else if(flag==='--view'&&['nets','pads','tracks','vias','drc'].includes(value))filters.views.add(value);
+    else if(flag==='--view'&&['nets','pads','tracks','vias','drc','airwires'].includes(value))filters.views.add(value);
     else if(flag==='--stage'&&!filters.stage)filters.stage=value;
     else if(flag==='--net')filters.nets.add(value);
     else if(flag==='--rule')filters.rules.add(value);
@@ -271,6 +272,11 @@ export function buildBrief(context,model,netlist,options={}){
     const inScope=x=>!scoped||selectedNets.has(x.net);
     const vias=model.viaDrills??[];
     if(views.has('tracks'))result.segments=page((model.routeLines??[]).filter(inScope),bounds);
+    if(views.has('airwires')){
+      const match=p=>refs.has(p.ref)&&(!pins.size||pins.has(String(p.number)));
+      result.airwires=page(airwireRows(model).filter(edge=>
+        (!nets.size||nets.has(edge.net))&&(!refs.size||match(edge.from)||match(edge.to))),bounds);
+    }
     if(views.has('vias'))result.vias=page(vias.filter(inScope),bounds);
     if(views.has('drc')){
       if(!model.drc?.verified||!Array.isArray(model.drc.findings))throw Error('Missing native DRC');
